@@ -1,0 +1,52 @@
+# Inventra
+
+Inventra is a forecasting-to-replenishment toolkit for small retailers. It compares demand
+forecasting methods (seasonal naive, Croston/TSB, a Kalman filter, a global LightGBM model and
+DeepAR) under rolling-origin backtests, then turns calibrated forecasts into reorder decisions.
+
+## Status
+
+| Step | Scope | Status |
+| --- | --- | --- |
+| 0 | Foundations | Implemented, tested locally |
+| 1 | Data pipeline | Planned |
+| 2 | Evaluation harness | Planned |
+| 3 | Baselines and features | Planned |
+| 4 | LightGBM | Planned |
+| 5 | Kalman filter | Planned |
+| 6 | Deep learning | Planned |
+| 7 | Hybrid, report and inventory layer | Planned |
+| 8 | API and web demo | Planned |
+| 9 | Deploy | Planned |
+
+## Setup (8 GB Mac)
+
+1. Install [uv](https://docs.astral.sh/uv/getting-started/installation/).
+2. Create the environment (uv fetches a project-local Python 3.12):
+
+   ```bash
+   uv sync
+   ```
+
+3. Install the git hooks:
+
+   ```bash
+   uv run pre-commit install
+   ```
+
+4. Run the checks:
+
+   ```bash
+   uv run pytest
+   uv run ruff check .
+   uv run mypy
+   ```
+
+## Data
+
+The data layout and download steps are in [data/README.md](data/README.md). Dataset details
+and limitations are in [docs/data-card.md](docs/data-card.md).
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE).
