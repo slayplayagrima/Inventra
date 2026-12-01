@@ -5,7 +5,16 @@ description = "Inventory demand forecasting and replenishment for small retailer
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 license = "Apache-2.0"
-dependencies = []
+dependencies = [
+    "numpy>=2.5.5",
+    "pandas>=3.1.2",
+    "pandera>=0.36.0",
+    "pyarrow>=26.0.1",
+    "pydantic-settings>=2.16.3",
+]
+
+[project.scripts]
+inventra-data = "inventra.data.pipeline:main"
 
 [build-system]
 requires = ["uv_build>=0.11.21,<0.12.0"]
@@ -24,6 +33,10 @@ python_version = "3.12"
 strict = true
 files = ["src"]
 
+[[tool.mypy.overrides]]
+module = ["pyarrow", "pyarrow.*"]
+ignore_missing_imports = true
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra --strict-markers"
@@ -33,7 +46,9 @@ markers = [
 
 [dependency-groups]
 dev = [
+    "hypothesis>=6.170.27",
     "mypy>=2.4.1",
+    "pandas-stubs>=3.1.0.261029",
     "pre-commit>=4.7.0",
     "pytest>=9.2.0",
     "ruff>=0.17.6",
