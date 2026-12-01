@@ -1,0 +1,39 @@
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+
+# Virtual environments
+.venv/
+
+# Tool caches
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+
+# Coverage reports
+.coverage
+htmlcov/
+
+# Build artefacts
+build/
+dist/
+*.egg-info/
+
+# Local environment files (keep the example)
+.env
+.env.*
+!.env.example
+
+# Data (never committed; see data/README.md)
+data/raw/
+data/interim/
+data/processed/
+
+# Experiment tracking
+mlruns/
+
+# Frontend dependencies
+node_modules/
+
+# macOS
+.DS_Store
