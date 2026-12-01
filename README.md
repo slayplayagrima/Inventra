@@ -9,7 +9,7 @@ DeepAR) under rolling-origin backtests, then turns calibrated forecasts into reo
 | Step | Scope | Status |
 | --- | --- | --- |
 | 0 | Foundations | Implemented, tested locally |
-| 1 | Data pipeline | Planned |
+| 1 | Data pipeline | Implemented, tested locally |
 | 2 | Evaluation harness | Planned |
 | 3 | Baselines and features | Planned |
 | 4 | LightGBM | Planned |
@@ -41,6 +41,18 @@ DeepAR) under rolling-origin backtests, then turns calibrated forecasts into reo
    uv run ruff check .
    uv run mypy
    ```
+
+## Prepare the data
+
+Unzip the M5 files as described in [data/README.md](data/README.md), then run:
+
+```bash
+uv run inventra-data prepare
+```
+
+This writes a versioned daily panel and its manifest to `data/processed/`. Options, the
+transformations and the availability flags are documented in
+[docs/data-pipeline.md](docs/data-pipeline.md).
 
 ## Data
 

@@ -25,5 +25,7 @@ See [docs/data-card.md](../docs/data-card.md) for what each file contains.
 
 ## Low-memory note (8 GB Macs)
 
-Never load the full `sales_train_evaluation.csv` or `sell_prices.csv` into pandas at once. Step 1
-adds chunked, filtered loading with compact dtypes.
+Never load the full `sales_train_evaluation.csv` or `sell_prices.csv` into pandas at once. The
+`inventra-data prepare` command streams both files in chunks, filters them early and stores
+compact dtypes. With the default config, its measured peak memory was about 0.7 GB. See
+[docs/data-pipeline.md](../docs/data-pipeline.md).
