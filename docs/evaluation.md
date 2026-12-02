@@ -98,3 +98,44 @@ Implement `forecast(history, future, quantiles)`. It must return one row per `(i
 `future`, with a `point` column and one `q<p>` column per quantile. The output must be
 non-negative, have no missing values, and have quantiles that do not cross. The runner checks
 all of this.
+
+## Baseline forecasters (Step 3)
+
+`src/inventra/models/intermittent.py` adds Croston, SBA and TSB. Each smooths per-series states
+and forecasts a flat daily rate. Masked training days are skipped, never treated as zero
+demand.
+
+- **Croston:** size ÷ interval, both updated only on days with a sale.
+- **SBA:** Croston × (1 − α/2).
+- **TSB:** probability of a sale × size. The probability is updated on every observed day, so
+  the forecast decays during long gaps.
+- **Intervals:** negative-binomial, with the mean equal to the point forecast and the dispersion
+  k = m² / (v − m) fitted to the series' own observed post-launch days over the last 364 days.
+  Series that are not over-dispersed use Poisson. Parameter uncertainty is ignored.
+- **Tuning (`--tune`):** α and β are taken from {0.05, 0.1, 0.2, 0.3}. They are chosen **per
+  demand segment** by mean per-series MASE on the **three tuning folds only**. Each series uses
+  its segment at each fold's own cutoff. `__all__` is the fallback setting.
+- **Fold context:** forecasters also receive a `FoldContext` with the fold and each series'
+  segment at the cutoff. It never contains availability flags.
+
+### Comparison with seasonal naive (`evaluation/comparison.py`)
+
+For each model, segment and primary metric, two checks are run:
+
+- **Paired bootstrap over series:** 2,000 resamples with seed 42. All of a series' folds move
+  together, giving a 95% interval for (model − seasonal naive).
+- **Majority-of-folds rule:** the model must be better in more than half the folds, with a mean
+  improvement larger than the fold-to-fold spread.
+
+The verdict is "better" or "worse" only when both checks agree. Otherwise it is "no clear
+difference".
+
+Primary metrics are MASE for smooth and erratic series, and MASE plus pinball loss at 0.9 and
+0.95 for intermittent and lumpy series. Overall results use MASE and WAPE.
+
+```bash
+uv run python -m inventra.evaluation.backtest \
+  --models naive,seasonal_naive,croston,sba,tsb --tune --report docs/results/baselines.md
+```
+
+The measured results are in [results/baselines.md](results/baselines.md).
