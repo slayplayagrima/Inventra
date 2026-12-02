@@ -11,6 +11,7 @@ from conftest import STOCKOUT_RUN, TinyM5
 from inventra.data.schemas import FLAG_COLUMNS
 from inventra.evaluation.backtest import (
     DEFAULT_QUANTILES,
+    FoldContext,
     NaiveForecaster,
     SeasonalNaiveForecaster,
     quantile_column,
@@ -30,12 +31,18 @@ class SpyForecaster:
 
     name: str = "spy"
     seen: list[tuple[pd.DataFrame, pd.DataFrame]] = field(default_factory=list)
+    contexts: list[FoldContext] = field(default_factory=list)
 
     def forecast(
-        self, history: pd.DataFrame, future: pd.DataFrame, quantiles: Sequence[float]
+        self,
+        history: pd.DataFrame,
+        future: pd.DataFrame,
+        quantiles: Sequence[float],
+        context: FoldContext,
     ) -> pd.DataFrame:
         """Store the inputs and return all-zero forecasts."""
         self.seen.append((history, future))
+        self.contexts.append(context)
         out = future[["id", "d_num"]].copy()
         out["point"] = 0.0
         for p in quantiles:
@@ -139,3 +146,16 @@ def test_validate_forecast_rejects_bad_output() -> None:
         validate_forecast(good.assign(point=-1.0), future, [0.5, 0.9], "m")
     with pytest.raises(ValueError, match="cross"):
         validate_forecast(good.assign(**{"q0.9": 0.5}), future, [0.5, 0.9], "m")
+
+
+def test_context_segments_come_from_the_training_window(
+    tiny_panel: pd.DataFrame, tiny_m5: TinyM5
+) -> None:
+    """The fold context gives each series its segment at the fold's cutoff, nothing else."""
+    spy = SpyForecaster()
+    run_backtest(tiny_panel, [spy], tiny_m5.config, folds=[FOLD])
+    context = spy.contexts[0]
+    train = tiny_panel[tiny_panel["d_num"] <= FOLD.cutoff_day]
+    expected = segments_at_cutoff(train, FOLD.cutoff_day).set_index("id")["segment"]
+    assert context.fold == FOLD
+    assert dict(context.segments) == {str(k): str(v) for k, v in expected.items()}
