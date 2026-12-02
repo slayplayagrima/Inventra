@@ -191,3 +191,12 @@ def build_tiny_m5(data_dir: Path) -> TinyM5:
 def tiny_m5(tmp_path: Path) -> TinyM5:
     """A fresh tiny M5 dataset in a temporary data directory."""
     return build_tiny_m5(tmp_path / "data")
+
+
+@pytest.fixture
+def tiny_panel(tiny_m5: TinyM5) -> pd.DataFrame:
+    """The prepared panel with every eligible tiny series (all but the never-selling one)."""
+    from inventra.data.pipeline import prepare
+
+    config = tiny_m5.config.model_copy(update={"n_series": 100})
+    return pd.read_parquet(prepare(tiny_m5.settings, config).panel_path)
