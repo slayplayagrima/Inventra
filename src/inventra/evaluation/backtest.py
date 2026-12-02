@@ -21,7 +21,7 @@ the same for every horizon. They are reference intervals, not a tuned probabilis
 import argparse
 import json
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -52,6 +52,18 @@ def quantile_column(p: float) -> str:
     return f"q{p:g}"
 
 
+@dataclass(frozen=True)
+class FoldContext:
+    """Fold-level information a forecaster may use, all known at the cutoff.
+
+    `segments` maps series id to its demand segment computed from the training window only.
+    It never contains availability flags.
+    """
+
+    fold: Fold
+    segments: Mapping[str, str]
+
+
 class Forecaster(Protocol):
     """Anything that turns a fold's history into forecasts for its future rows."""
 
@@ -61,7 +73,11 @@ class Forecaster(Protocol):
         ...
 
     def forecast(
-        self, history: pd.DataFrame, future: pd.DataFrame, quantiles: Sequence[float]
+        self,
+        history: pd.DataFrame,
+        future: pd.DataFrame,
+        quantiles: Sequence[float],
+        context: FoldContext,
     ) -> pd.DataFrame:
         """Return one row per future (id, d_num) with `point` and one column per quantile."""
         ...
@@ -129,7 +145,11 @@ class NaiveForecaster:
     name: str = "naive"
 
     def forecast(
-        self, history: pd.DataFrame, future: pd.DataFrame, quantiles: Sequence[float]
+        self,
+        history: pd.DataFrame,
+        future: pd.DataFrame,
+        quantiles: Sequence[float],
+        context: FoldContext,
     ) -> pd.DataFrame:
         """Last observed value, with lag-1 residual quantiles."""
         ids, values = _target_matrix(history)
@@ -153,7 +173,11 @@ class SeasonalNaiveForecaster:
     max_weeks: int = 52
 
     def forecast(
-        self, history: pd.DataFrame, future: pd.DataFrame, quantiles: Sequence[float]
+        self,
+        history: pd.DataFrame,
+        future: pd.DataFrame,
+        quantiles: Sequence[float],
+        context: FoldContext,
     ) -> pd.DataFrame:
         """Same-weekday value, with lag-`season` residual quantiles."""
         ids, values = _target_matrix(history)
@@ -298,6 +322,7 @@ def run_backtest(
         if "target" in future.columns or "sales" in future.columns:
             raise LeakageError("future frame must not contain sales")
         segments = segments_at_cutoff(train, fold.cutoff_day).set_index("id")["segment"]
+        segment_map = {str(key): str(value) for key, value in segments.items()}
         scale = _scales(history)
         infos.append(_fold_info(fold, train, masks))
         base = test[["id", "store_id", "cat_id", "d_num", "sales"]].astype(
@@ -309,7 +334,8 @@ def run_backtest(
         base["segment"] = base["id"].map(segments.astype("str"))
         base["scale"] = base["id"].map(scale)
         for forecaster in forecasters:
-            raw = forecaster.forecast(history.copy(), future.copy(), quantiles)
+            context = FoldContext(fold, segment_map)
+            raw = forecaster.forecast(history.copy(), future.copy(), quantiles, context)
             forecast = validate_forecast(raw, future, quantiles, forecaster.name)
             rows = pd.concat([base, forecast.drop(columns=["id", "d_num"])], axis=1)
             rows.insert(0, "model", forecaster.name)
@@ -389,53 +415,152 @@ def _find_panel(settings: Settings) -> Path:
     return panels[0]
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    """Run the reference baselines over the test folds and print a summary."""
-    parser = argparse.ArgumentParser(description="Backtest the reference baselines.")
+MODEL_CHOICES: tuple[str, ...] = ("naive", "seasonal_naive", "croston", "sba", "tsb")
+SUMMARY_COLUMNS: tuple[str, ...] = (
+    "model",
+    "group_type",
+    "group",
+    "n_folds",
+    "n_series_mean",
+    "wape_mean",
+    "wape_std",
+    "mase_mean",
+    "bias_mean",
+    "pinball_mean_mean",
+    "coverage_50_mean",
+    "coverage_90_mean",
+    "n_mase_undefined_mean",
+)
+
+
+def _parse_models(text: str) -> list[str]:
+    names = [name.strip() for name in text.split(",") if name.strip()]
+    unknown = sorted(set(names) - set(MODEL_CHOICES))
+    if unknown or not names:
+        raise argparse.ArgumentTypeError(
+            f"unknown model(s) {unknown}; choose from {', '.join(MODEL_CHOICES)}"
+        )
+    return list(dict.fromkeys(names))
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Backtest forecasters on rolling-origin folds.")
     parser.add_argument("--panel", type=Path, help="prepared panel parquet")
     parser.add_argument("--folds", choices=["test", "tune", "all"], default="test")
-    args = parser.parse_args(argv)
+    parser.add_argument(
+        "--models",
+        type=_parse_models,
+        default=["naive", "seasonal_naive"],
+        help=f"comma-separated, from: {', '.join(MODEL_CHOICES)}",
+    )
+    parser.add_argument(
+        "--tune",
+        action="store_true",
+        help="tune croston/sba/tsb per segment on the tuning folds before testing",
+    )
+    parser.add_argument("--report", type=Path, help="write a markdown report to this path")
+    parser.add_argument("--bootstrap", type=int, default=2000, help="bootstrap resamples")
+    parser.add_argument("--seed", type=int, default=42, help="bootstrap seed")
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Run the chosen forecasters over the folds, print a summary, optionally write a report."""
+    from inventra.evaluation import comparison
+    from inventra.models import intermittent
+
+    args = _build_parser().parse_args(argv)
+    if args.tune and args.folds != "test":
+        print("error: --tune scores on test folds only; use --folds test", file=sys.stderr)
+        return 2
+    if args.report and "seasonal_naive" not in args.models:
+        print("error: --report compares against seasonal_naive; include it", file=sys.stderr)
+        return 2
     try:
         panel_path = args.panel or _find_panel(Settings())
         panel = pd.read_parquet(panel_path)
     except (FileNotFoundError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
-    folds = [
-        fold
-        for fold in make_folds(int(panel["d_num"].max()))
-        if args.folds == "all" or fold.kind == args.folds
-    ]
-    result = run_backtest(
-        panel, [NaiveForecaster(), SeasonalNaiveForecaster()], _load_config(panel_path), folds
-    )
+    config = _load_config(panel_path)
+    all_folds = make_folds(int(panel["d_num"].max()))
+    folds = [fold for fold in all_folds if args.folds == "all" or fold.kind == args.folds]
+    tune_folds = [fold for fold in all_folds if fold.kind == "tune"]
+    if args.tune and not tune_folds:
+        print("error: --tune needs tuning folds, but this panel is too short", file=sys.stderr)
+        return 2
+
+    forecasters: list[Forecaster] = []
+    tuned: dict[str, dict[str, tuple[float, float, float]]] = {}
+    for name in args.models:
+        if name == "naive":
+            forecasters.append(NaiveForecaster())
+        elif name == "seasonal_naive":
+            forecasters.append(SeasonalNaiveForecaster())
+        else:
+            method = intermittent.METHOD_BY_NAME[name]
+            params: dict[str, intermittent.Params] = {}
+            if args.tune:
+                tuning = intermittent.tune(panel, config, method, tune_folds)
+                params = tuning.params
+                scores_by = tuning.grid.set_index(["segment", "alpha", "beta"])["mase_mean"]
+                tuned[name] = {
+                    segment: (p.alpha, p.beta, float(scores_by.loc[(segment, p.alpha, p.beta)]))
+                    for segment, p in sorted(params.items())
+                }
+            forecasters.append(intermittent.make_forecaster(method, params))
+
+    result = run_backtest(panel, forecasters, config, folds)
     print(f"panel: {panel_path}")
-    print("REFERENCE BASELINES - harness check, not a model comparison")
-    for info in result.folds:
-        print(
-            f"fold={info.fold} cutoff={info.cutoff_day} "
-            f"train_stockout_recomputed={info.train_stockout_rate_recomputed:.4f} "
-            f"train_stockout_full_history={info.train_stockout_rate_full_history:.4f} "
-            f"test_scored_share={info.test_scored_share:.4f}"
-        )
-    summary = summarize(result.scores)
-    columns = [
-        "model",
-        "group_type",
-        "group",
-        "n_folds",
-        "n_series_mean",
-        "wape_mean",
-        "wape_std",
-        "mase_mean",
-        "bias_mean",
-        "pinball_mean_mean",
-        "coverage_50_mean",
-        "coverage_90_mean",
-        "n_mase_undefined_mean",
+    fold_lines = [
+        f"fold={info.fold} cutoff={info.cutoff_day} "
+        f"train_stockout_recomputed={info.train_stockout_rate_recomputed:.4f} "
+        f"train_stockout_full_history={info.train_stockout_rate_full_history:.4f} "
+        f"test_scored_share={info.test_scored_share:.4f}"
+        for info in result.folds
     ]
-    with pd.option_context("display.width", 200, "display.max_columns", 20):
-        print(summary[columns].round(4).to_string(index=False))
+    print("\n".join(fold_lines))
+    for model_name, by_segment in tuned.items():
+        for segment, (alpha, beta, score) in by_segment.items():
+            print(
+                f"tuned {model_name} segment={segment} alpha={alpha} beta={beta} mase={score:.4f}"
+            )
+    summary = summarize(result.scores)
+    with pd.option_context("display.width", 220, "display.max_columns", 20):
+        print(summary[list(SUMMARY_COLUMNS)].round(4).to_string(index=False))
+    if args.report:
+        compared = comparison.compare(
+            result.predictions,
+            result.scores,
+            args.models,
+            DEFAULT_QUANTILES,
+            n_boot=args.bootstrap,
+            seed=args.seed,
+        )
+        manifest = panel_path.with_name(panel_path.name.replace(".parquet", ".manifest.json"))
+        dataset_hash = (
+            json.loads(manifest.read_text())["dataset_hash"] if manifest.is_file() else "unknown"
+        )
+        provenance = {
+            "panel": panel_path.name,
+            "dataset hash": dataset_hash,
+            "models": ", ".join(args.models),
+            "test folds (cutoff day)": ", ".join(str(f.cutoff_day) for f in folds),
+            "tuning": "per segment on tuning folds" if args.tune else "none (defaults)",
+            "quantiles": ", ".join(f"{p:g}" for p in DEFAULT_QUANTILES),
+            "bootstrap": f"{args.bootstrap} resamples, seed {args.seed}",
+            "command": "python -m inventra.evaluation.backtest " + " ".join(argv or sys.argv[1:]),
+        }
+        text = comparison.render_report(
+            summary=summary,
+            comparison=compared,
+            tuned=tuned,
+            fold_lines=fold_lines,
+            provenance=provenance,
+        )
+        args.report.parent.mkdir(parents=True, exist_ok=True)
+        args.report.write_text(text + "\n")
+        print(f"report: {args.report}")
     return 0
 
 

@@ -12,9 +12,9 @@ DeepAR) under rolling-origin backtests, then turns calibrated forecasts into reo
 | 1 | Data pipeline | Implemented, tested locally |
 | - | Research review ([research/](research/)) | Written |
 | 2 | Backtest harness (folds, per-fold masks and segments, metrics, naive and seasonal-naive references) | Implemented, tested locally |
-| 3 | Intermittent-demand baselines and leakage-safe features | Planned |
+| 3 | Baseline forecasters (Croston, SBA, TSB; negative-binomial intervals; per-segment tuning; [results](docs/results/baselines.md)) | Implemented, tested locally |
 | 4 | Kalman filter | Planned |
-| 5 | LightGBM | Planned |
+| 5 | LightGBM and leakage-safe features | Planned |
 | 6 | DeepAR (optional) | Planned |
 | 7 | Inventory optimisation and explanations | Planned |
 | 8 | Full-stack application | Planned |
@@ -64,8 +64,16 @@ uv run python -m inventra.evaluation.backtest --folds test
 ```
 
 This runs the naive and seasonal-naive reference baselines over the six rolling-origin test
-folds. Its output is a harness check, not a model comparison. See
-[docs/evaluation.md](docs/evaluation.md).
+folds. To add Croston, SBA and TSB, tune them on the tuning folds and write the comparison
+report:
+
+```bash
+uv run python -m inventra.evaluation.backtest \
+  --models naive,seasonal_naive,croston,sba,tsb --tune --report docs/results/baselines.md
+```
+
+See [docs/evaluation.md](docs/evaluation.md) and the measured results in
+[docs/results/baselines.md](docs/results/baselines.md).
 
 ## Data
 
