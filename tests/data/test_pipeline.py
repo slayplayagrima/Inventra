@@ -15,13 +15,37 @@ from inventra.data.schemas import FLAG_COLUMNS
 
 
 def test_prepare_writes_parquet_and_manifest(tiny_m5: TinyM5) -> None:
-    """A run writes both outputs, named by the dataset hash, and nothing else."""
+    """A run writes the panel, both segment files and the manifest, named by the hash, only."""
     result = prepare(tiny_m5.settings, tiny_m5.config)
-    assert result.panel_path.is_file()
-    assert result.manifest_path.is_file()
-    assert result.panel_path.name == f"m5_panel_{result.dataset_hash[:12]}.parquet"
+    short = result.dataset_hash[:12]
+    assert result.panel_path.name == f"m5_panel_{short}.parquet"
+    assert result.segments_path.name == f"demand_segments_{short}.csv"
+    assert result.segments_by_fold_path.name == f"demand_segments_by_fold_{short}.csv"
     written = sorted(path.name for path in result.panel_path.parent.iterdir())
-    assert written == sorted([result.panel_path.name, result.manifest_path.name])
+    expected = [
+        result.panel_path.name,
+        result.manifest_path.name,
+        result.segments_path.name,
+        result.segments_by_fold_path.name,
+    ]
+    assert written == sorted(expected)
+
+
+def test_segment_files_have_the_agreed_columns(tiny_m5: TinyM5) -> None:
+    """Descriptive and per-fold segment files have the agreed columns and one row per series."""
+    result = prepare(tiny_m5.settings, tiny_m5.config)
+    descriptive = pd.read_csv(result.segments_path)
+    by_fold = pd.read_csv(result.segments_by_fold_path)
+    n_series = tiny_m5.config.n_series
+    assert list(descriptive.columns) == ["id", "adi", "cv2", "segment"]
+    assert len(descriptive) == n_series
+    assert list(by_fold.columns) == ["id", "fold", "cutoff_day", "adi", "cv2", "segment"]
+    folds = result.manifest["demand_segments"]["folds"]
+    assert len(by_fold) == n_series * len(folds)
+    assert sorted(by_fold["cutoff_day"].unique().tolist()) == [f["cutoff_day"] for f in folds]
+    entry = result.manifest["demand_segments"]["by_fold"]
+    assert entry["file"] == result.segments_by_fold_path.name
+    assert entry["n_rows"] == len(by_fold)
 
 
 def test_prepare_is_deterministic(tiny_m5: TinyM5) -> None:

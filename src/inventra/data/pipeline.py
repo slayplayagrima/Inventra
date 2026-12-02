@@ -10,7 +10,12 @@ Steps, in order:
 5. Pass 2: stream the sales file again and keep only the sampled rows.
 6. Read prices for the sampled (store, item) pairs.
 7. Build the long panel and add availability flags.
-8. Validate and write `m5_panel_<hash12>.parquet` and its manifest, atomically.
+8. Validate and write `m5_panel_<hash12>.parquet` atomically.
+9. Write the demand-segment companions, atomically:
+   `demand_segments_<hash12>.csv` (full history, descriptive only) and
+   `demand_segments_by_fold_<hash12>.csv` (each backtest fold's segments, computed from that
+   fold's training window only).
+10. Write the manifest, atomically.
 
 The dataset hash is the SHA-256 of the pipeline config plus the input checksums, so the same
 inputs and config always give the same file names and contents.
@@ -48,6 +53,8 @@ from inventra.data.panel import build_panel
 from inventra.data.profiling import profile_chunk
 from inventra.data.sampling import stratified_sample
 from inventra.data.schemas import FLAG_COLUMNS, PANEL_SCHEMA, validate_frame
+from inventra.evaluation.segments import descriptive_segments, fold_segments
+from inventra.evaluation.splits import make_folds
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +72,8 @@ class PrepareResult:
     panel_path: Path
     manifest_path: Path
     manifest: dict[str, Any]
+    segments_path: Path
+    segments_by_fold_path: Path
 
 
 def dataset_hash(config: PipelineConfig, inputs: Sequence[dict[str, Any]]) -> str:
@@ -86,6 +95,15 @@ def _atomic_write(target: Path, write: Callable[[Path], None]) -> None:
         os.replace(tmp, target)
     finally:
         tmp.unlink(missing_ok=True)
+
+
+def _file_entry(path: Path, n_rows: int) -> dict[str, Any]:
+    return {
+        "file": path.name,
+        "bytes": path.stat().st_size,
+        "sha256": file_sha256(path),
+        "n_rows": n_rows,
+    }
 
 
 def _counts(series: pd.Series) -> dict[str, int]:
@@ -169,6 +187,22 @@ def prepare(settings: Settings, config: PipelineConfig) -> PrepareResult:
     table = pa.Table.from_pandas(panel, preserve_index=False)
     _atomic_write(panel_path, lambda tmp: pq.write_table(table, tmp, compression="zstd"))
 
+    folds = make_folds(header.n_days)
+    segments_path = out_dir / f"demand_segments_{digest[:12]}.csv"
+    by_fold_path = out_dir / f"demand_segments_by_fold_{digest[:12]}.csv"
+    segment_tables = {
+        segments_path: descriptive_segments(panel),
+        by_fold_path: fold_segments(panel, folds),
+    }
+    for path, table_frame in segment_tables.items():
+        csv_text = table_frame.to_csv(index=False, float_format="%.6f", lineterminator="\n")
+
+        def _write_csv(tmp: Path, content: str = csv_text) -> None:
+            tmp.write_text(content)
+
+        _atomic_write(path, _write_csv)
+    logger.info("event=segments_written n_folds=%d", len(folds))
+
     selected_profiles = profiles.loc[profiles["id"].isin(wanted)]
     strata = selected_profiles.astype({"store_id": "str", "cat_id": "str", "pattern": "str"})
     by_stratum = (
@@ -209,6 +243,15 @@ def prepare(settings: Settings, config: PipelineConfig) -> PrepareResult:
             "bytes": panel_path.stat().st_size,
             "sha256": file_sha256(panel_path),
         },
+        "demand_segments": {
+            "descriptive": _file_entry(segments_path, len(segment_tables[segments_path])),
+            "by_fold": _file_entry(by_fold_path, len(segment_tables[by_fold_path])),
+            "descriptive_note": "full history; dataset description only, never fold training",
+            "folds": [
+                {"name": fold.name, "kind": fold.kind, "cutoff_day": fold.cutoff_day}
+                for fold in folds
+            ],
+        },
         "created_at": datetime.now(UTC).isoformat(timespec="seconds"),
     }
     text = json.dumps(manifest, indent=2, sort_keys=True) + "\n"
@@ -218,7 +261,7 @@ def prepare(settings: Settings, config: PipelineConfig) -> PrepareResult:
 
     _atomic_write(manifest_path, _write_manifest)
     logger.info("event=written panel=%s manifest=%s", panel_path, manifest_path)
-    return PrepareResult(digest, panel_path, manifest_path, manifest)
+    return PrepareResult(digest, panel_path, manifest_path, manifest, segments_path, by_fold_path)
 
 
 def _build_parser() -> argparse.ArgumentParser:

@@ -10,14 +10,17 @@ DeepAR) under rolling-origin backtests, then turns calibrated forecasts into reo
 | --- | --- | --- |
 | 0 | Foundations | Implemented, tested locally |
 | 1 | Data pipeline | Implemented, tested locally |
-| 2 | Evaluation harness | Planned |
-| 3 | Baselines and features | Planned |
-| 4 | LightGBM | Planned |
-| 5 | Kalman filter | Planned |
-| 6 | Deep learning | Planned |
-| 7 | Hybrid, report and inventory layer | Planned |
-| 8 | API and web demo | Planned |
-| 9 | Deploy | Planned |
+| - | Research review ([research/](research/)) | Written |
+| 2 | Backtest harness (folds, per-fold masks and segments, metrics, naive and seasonal-naive references) | Implemented, tested locally |
+| 3 | Intermittent-demand baselines and leakage-safe features | Planned |
+| 4 | Kalman filter | Planned |
+| 5 | LightGBM | Planned |
+| 6 | DeepAR (optional) | Planned |
+| 7 | Inventory optimisation and explanations | Planned |
+| 8 | Full-stack application | Planned |
+| 9 | Visual stock-taking (SAM 3) | Planned |
+| 10 | Invoice extraction | Planned |
+| 11 | Deployment | Planned |
 
 ## Setup (8 GB Mac)
 
@@ -50,9 +53,19 @@ Unzip the M5 files as described in [data/README.md](data/README.md), then run:
 uv run inventra-data prepare
 ```
 
-This writes a versioned daily panel and its manifest to `data/processed/`. Options, the
-transformations and the availability flags are documented in
+This writes a versioned daily panel, its demand-segment files and its manifest to
+`data/processed/`. Options, the transformations and the availability flags are documented in
 [docs/data-pipeline.md](docs/data-pipeline.md).
+
+## Backtest harness
+
+```bash
+uv run python -m inventra.evaluation.backtest --folds test
+```
+
+This runs the naive and seasonal-naive reference baselines over the six rolling-origin test
+folds. Its output is a harness check, not a model comparison. See
+[docs/evaluation.md](docs/evaluation.md).
 
 ## Data
 
