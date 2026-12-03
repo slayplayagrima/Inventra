@@ -139,3 +139,55 @@ uv run python -m inventra.evaluation.backtest \
 ```
 
 The measured results are in [results/baselines.md](results/baselines.md).
+
+## Kalman filter (Step 4)
+
+`src/inventra/models/kalman.py` adds linear Gaussian state-space forecasters, run in batches
+across all series with NumPy.
+
+| Model name | Variant | States |
+| --- | --- | --- |
+| `kalman_ll` | Local level | level |
+| `kalman_ll_s7` | Local level with a weekly dummy seasonal | level, 6 seasonal |
+| `kalman_llt` | Local linear trend | level, slope |
+
+- **Estimation:** each series' variance ratios (process ÷ observation noise) maximise the
+  concentrated log-likelihood over a log-spaced grid. The observation variance has a closed
+  form. Fitting uses the fold's training window only. The first 7 observed days of each series
+  are left out of the likelihood, because the start is approximately diffuse.
+- **Masked days:** they are treated as missing, so the filter skips the update. The study also
+  runs a "fed as zeros" variant for comparison.
+- **Forecasts and intervals:**
+  - forecasts are h-step means clipped at 0;
+  - Gaussian intervals (`--kalman-intervals gaussian`, names ending `_gauss` in the study) are
+    mean ± z·sd, clipped at 0;
+  - empirical intervals (the default) use quantiles of the standardised one-step residuals
+    from the last 364 training days, scaled by each horizon's predicted standard deviation.
+- **Cross-check:** one-step predictions match statsmodels `UnobservedComponents` for LL+S7 and
+  LLT, on 2 series with missing days. statsmodels is a dev-only dependency, used only in this
+  test.
+
+### Study and retention (`kalman_study.py`)
+
+```bash
+uv run python -m inventra.models.kalman_study \
+  --panel data/processed/m5_panel_<hash12>.parquet --report docs/results/kalman.md
+```
+
+The protocol is fixed before any test fold is scored.
+
+1. **On the three tuning folds:**
+   - tune Croston, SBA and TSB per segment;
+   - choose each segment's Kalman variant by mean per-series MASE;
+   - choose each segment's best Croston-family method by the same measure.
+2. **On the six test folds,** run everything once:
+   - seasonal naive and the tuned Croston family;
+   - each Kalman variant with both interval types;
+   - local level fed with zeros on masked days (Q5);
+   - local level with fixed noise ratios (Q2);
+   - `kalman_selected`, which uses each series' segment variant.
+3. **Retention:** the family is kept only if `kalman_selected` is "better" on every primary
+   metric of at least one segment, against both seasonal naive and that segment's best
+   Croston-family method. The same bootstrap and fold rule as Step 3 apply.
+
+The measured results and the decision are in [results/kalman.md](results/kalman.md).
