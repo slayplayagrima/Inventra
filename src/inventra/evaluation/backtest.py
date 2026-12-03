@@ -415,7 +415,16 @@ def _find_panel(settings: Settings) -> Path:
     return panels[0]
 
 
-MODEL_CHOICES: tuple[str, ...] = ("naive", "seasonal_naive", "croston", "sba", "tsb")
+MODEL_CHOICES: tuple[str, ...] = (
+    "naive",
+    "seasonal_naive",
+    "croston",
+    "sba",
+    "tsb",
+    "kalman_ll",
+    "kalman_ll_s7",
+    "kalman_llt",
+)
 SUMMARY_COLUMNS: tuple[str, ...] = (
     "model",
     "group_type",
@@ -459,6 +468,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="tune croston/sba/tsb per segment on the tuning folds before testing",
     )
     parser.add_argument("--report", type=Path, help="write a markdown report to this path")
+    parser.add_argument(
+        "--kalman-intervals",
+        choices=["empirical", "gaussian"],
+        default="empirical",
+        help="interval type for Kalman models",
+    )
     parser.add_argument("--bootstrap", type=int, default=2000, help="bootstrap resamples")
     parser.add_argument("--seed", type=int, default=42, help="bootstrap seed")
     return parser
@@ -467,7 +482,7 @@ def _build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the chosen forecasters over the folds, print a summary, optionally write a report."""
     from inventra.evaluation import comparison
-    from inventra.models import intermittent
+    from inventra.models import intermittent, kalman
 
     args = _build_parser().parse_args(argv)
     if args.tune and args.folds != "test":
@@ -497,6 +512,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             forecasters.append(NaiveForecaster())
         elif name == "seasonal_naive":
             forecasters.append(SeasonalNaiveForecaster())
+        elif name.startswith("kalman_"):
+            variant = kalman.VARIANT_BY_NAME[name.removeprefix("kalman_")]
+            forecasters.append(kalman.make_kalman(variant, args.kalman_intervals, name=name))
         else:
             method = intermittent.METHOD_BY_NAME[name]
             params: dict[str, intermittent.Params] = {}
