@@ -40,3 +40,6 @@ node_modules/
 
 # Trained model artefacts (never committed)
 artifacts/
+
+# Local databases (never committed)
+*.db

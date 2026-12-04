@@ -6,16 +6,19 @@ readme = "README.md"
 requires-python = ">=3.12,<3.13"
 license = "Apache-2.0"
 dependencies = [
+    "alembic>=1.20.1",
     "lightgbm>=4.7.0",
     "numpy>=2.5.5",
     "pandas>=3.1.2",
     "pandera>=0.36.0",
     "pyarrow>=26.0.1",
     "pydantic-settings>=2.16.3",
+    "sqlalchemy>=2.1.9",
 ]
 
 [project.scripts]
 inventra-data = "inventra.data.pipeline:main"
+inventra-batch = "inventra.services.batch:main"
 
 [build-system]
 requires = ["uv_build>=0.11.21,<0.12.0"]

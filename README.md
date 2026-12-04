@@ -17,7 +17,7 @@ DeepAR) under rolling-origin backtests, then turns calibrated forecasts into reo
 | 5 | LightGBM and leakage-safe features (retained for smooth series only; [results](docs/results/lightgbm.md)) | Implemented, tested locally |
 | 6 | DeepAR (optional) | Planned |
 | 7 | Inventory optimisation (lead-time calibration, order-up-to policy, SIMULATED replay; [results](docs/results/inventory.md)) | Implemented, tested locally |
-| 8 | Full-stack application | Planned |
+| 8 | Full-stack application (7a: database and batch serving pipeline, [docs](docs/serving.md); API and UI planned) | In progress |
 | 9 | Visual stock-taking (SAM 3) | Planned |
 | 10 | Invoice extraction | Planned |
 | 11 | Deployment | Planned |
@@ -105,6 +105,18 @@ uv run python -m inventra.inventory.study \
 This calibrates lead-time demand uncertainty on the tuning folds, validates it on the test
 folds and replays the order-up-to policy over 168 days. **Inventory outcomes are simulated**;
 daily forecast bands are never used as safety stock. See [docs/inventory.md](docs/inventory.md).
+
+## Batch serving
+
+```bash
+uv run inventra-batch --database-url sqlite:///data/inventra.db all \
+  --panel data/processed/m5_panel_<hash12>.parquet \
+  --calibration artifacts/inventory_calibration_<hash12>.json
+```
+
+This loads the validated panel into the product database and writes immutable, atomic model runs:
+calibration, Kalman forecasts and order-up-to recommendations, each with provenance. Stock is
+deterministic demo stock labelled "demo-simulated". See [docs/serving.md](docs/serving.md).
 
 ## Data
 
