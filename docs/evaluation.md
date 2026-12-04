@@ -256,3 +256,39 @@ uv run python -m inventra.models.lightgbm_study \
   the git-ignored `artifacts/` folder.
 
 The measured results are in [results/lightgbm.md](results/lightgbm.md).
+
+### Interpretation and limits of the Step 5 results
+
+These points come from the Step 5 engineering review and qualify everything in
+[results/lightgbm.md](results/lightgbm.md).
+
+1. **Modest, concentrated advantage.** LightGBM's incremental advantage over the selected
+   Kalman model is modest and concentrated in smooth series: MASE 0.757 vs 0.772, a consistent
+   observed advantage in 5 of 6 test folds. Overall, erratic and lumpy results show no clear
+   difference, and intermittent MASE is worse (0.932 vs 0.916). The results do not establish
+   broad superiority over Kalman.
+2. **Long rolling averages dominate.** About 90% (90.3%) of the point model's split gain comes
+   from the five rolling-mean features: mean_364 0.274, mean_112 0.262, mean_56 0.215, mean_28
+   0.105 and mean_7 0.047. Calendar, event and price features carry little weight. Gain share
+   describes how the trees split, not how much each feature contributes to accuracy.
+3. **Daily quantile bands are not inventory-ready**, especially for intermittent demand (50%
+   band coverage 0.61 ± 0.10 across folds). They forecast single-day demand and must not be
+   used as lead-time safety stock.
+4. **Low tuning sensitivity is not optimality.** The four tested configurations scored within
+   0.004 MASE of each other on the tuning folds. That shows low sensitivity within this small
+   grid, not that the configuration is globally optimal.
+5. **SciPy is a runtime dependency.** It comes in through lightgbm. Deployment compatibility
+   (Python version, platform wheels, image size) must be checked before hosting.
+6. **Scope of the evidence.** Measured performance applies to the current 500-series sample
+   (three stores, equal allocation per stratum, not population-weighted) and its six
+   rolling-origin test folds, which have been reused across Steps 2-5.
+
+For the first hosted version, Kalman remains the universal default model. LightGBM for smooth
+series stays an opt-in candidate, activated only through a single model-selection layer, never
+hardcoded across the API.
+
+## Inventory (Step 6)
+
+Lead-time demand calibration, replenishment policies and the simulated replay are documented
+in [inventory.md](inventory.md). Forecast accuracy (this document) and inventory outcomes are
+evaluated separately.

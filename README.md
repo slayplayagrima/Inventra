@@ -16,7 +16,7 @@ DeepAR) under rolling-origin backtests, then turns calibrated forecasts into reo
 | 4 | Kalman filter (LL, LL+S7, LLT; retained under the agreed rule, [results](docs/results/kalman.md)) | Implemented, tested locally |
 | 5 | LightGBM and leakage-safe features (retained for smooth series only; [results](docs/results/lightgbm.md)) | Implemented, tested locally |
 | 6 | DeepAR (optional) | Planned |
-| 7 | Inventory optimisation and explanations | Planned |
+| 7 | Inventory optimisation (lead-time calibration, order-up-to policy, SIMULATED replay; [results](docs/results/inventory.md)) | Implemented, tested locally |
 | 8 | Full-stack application | Planned |
 | 9 | Visual stock-taking (SAM 3) | Planned |
 | 10 | Invoice extraction | Planned |
@@ -74,6 +74,37 @@ uv run python -m inventra.evaluation.backtest \
 
 See [docs/evaluation.md](docs/evaluation.md) and the measured results in
 [docs/results/baselines.md](docs/results/baselines.md).
+
+### Current model status
+
+- **Default model:** Kalman (local level + weekly seasonal) is the default forecaster for
+  every segment.
+- **LightGBM:** an opt-in candidate for smooth series only. Its advantage there is modest
+  (MASE 0.757 vs 0.772), and it shows no clear difference elsewhere (worse on intermittent
+  series).
+- **Features:** about 90% of LightGBM's split gain comes from long rolling-average features,
+  not calendar, event or price effects.
+- **Bands:** daily quantile bands from any model are **not inventory-ready**, especially for
+  intermittent demand.
+- **Tuning:** low tuning sensitivity across the four tested LightGBM configurations is not
+  evidence of global optimality.
+- **Deployment:** SciPy is a runtime dependency (via lightgbm); deployment compatibility is
+  still to be checked.
+- **Scope:** all measured results apply to the current 500-series sample and its six test
+  folds.
+
+Details: [docs/evaluation.md](docs/evaluation.md#interpretation-and-limits-of-the-step-5-results).
+
+## Inventory recommendations
+
+```bash
+uv run python -m inventra.inventory.study \
+  --panel data/processed/m5_panel_<hash12>.parquet --report docs/results/inventory.md
+```
+
+This calibrates lead-time demand uncertainty on the tuning folds, validates it on the test
+folds and replays the order-up-to policy over 168 days. **Inventory outcomes are simulated**;
+daily forecast bands are never used as safety stock. See [docs/inventory.md](docs/inventory.md).
 
 ## Data
 
