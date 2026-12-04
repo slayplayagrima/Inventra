@@ -1,0 +1,239 @@
+"""Database schema (SQLAlchemy 2.0, portable across SQLite and PostgreSQL).
+
+Three groups of tables:
+
+- **Reference data:** `datasets`, `stores`, `products`, `series`, `daily_sales`. Loaded from a
+  validated panel and keyed by its dataset hash.
+- **Model runs:** `model_runs` plus the rows each run produces, which reference it:
+  `series_fits`, `forecasts`, `calibration_entries` and `recommendations`. A run and all its
+  rows are written in one transaction, with the run's status already final. So readers never
+  see a partial run, and a run is never modified afterwards (see `IMMUTABLE`).
+- **Stock positions:** `inventory_snapshots`, append-only. The newest snapshot per series is
+  the current position, and every snapshot records its source (for example "demo-simulated" or
+  "manual").
+
+**Calibration support versus validation.** A (model, segment, lead time, service level)
+combination is *supported* only if a calibration entry exists for it; anything else is
+unsupported. A supported entry carries its own `status`: "validated", "not_validated" or
+"not_checked". Validation is never inferred from the fact that a setting was evaluated.
+"""
+
+from datetime import date, datetime
+from typing import Any
+
+from sqlalchemy import (
+    JSON,
+    Date,
+    DateTime,
+    Float,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    event,
+)
+from sqlalchemy.orm import DeclarativeBase, Mapped, Mapper, mapped_column
+
+RUN_KINDS = ("forecast", "calibration", "recommendation")
+RUN_STATUSES = ("succeeded", "failed")
+CALIBRATION_STATUSES = ("validated", "not_validated", "not_checked")
+
+
+class Base(DeclarativeBase):
+    """Declarative base for every table."""
+
+
+class Dataset(Base):
+    """A loaded, validated panel (one per dataset hash)."""
+
+    __tablename__ = "datasets"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    source: Mapped[str] = mapped_column(String(200))
+    n_series: Mapped[int] = mapped_column(Integer)
+    first_day: Mapped[date] = mapped_column(Date)
+    last_day: Mapped[date] = mapped_column(Date)
+    scope_note: Mapped[str] = mapped_column(Text)
+    loaded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class Store(Base):
+    """A store and its state."""
+
+    __tablename__ = "stores"
+
+    id: Mapped[str] = mapped_column(String(20), primary_key=True)
+    state: Mapped[str] = mapped_column(String(10))
+
+
+class Product(Base):
+    """An item with its department and category."""
+
+    __tablename__ = "products"
+
+    id: Mapped[str] = mapped_column(String(60), primary_key=True)
+    dept_id: Mapped[str] = mapped_column(String(40))
+    cat_id: Mapped[str] = mapped_column(String(40))
+
+
+class Series(Base):
+    """A product sold in a store (one demand time series)."""
+
+    __tablename__ = "series"
+
+    id: Mapped[str] = mapped_column(String(100), primary_key=True)
+    product_id: Mapped[str] = mapped_column(ForeignKey("products.id"))
+    store_id: Mapped[str] = mapped_column(ForeignKey("stores.id"))
+    dataset_id: Mapped[str] = mapped_column(ForeignKey("datasets.id"))
+
+
+class DailySales(Base):
+    """Recorded daily unit sales and the week's price, if any."""
+
+    __tablename__ = "daily_sales"
+
+    series_id: Mapped[str] = mapped_column(ForeignKey("series.id"), primary_key=True)
+    day: Mapped[date] = mapped_column(Date, primary_key=True)
+    d_num: Mapped[int] = mapped_column(Integer)
+    units: Mapped[int] = mapped_column(Integer)
+    sell_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    snap: Mapped[int] = mapped_column(Integer)
+    event_name: Mapped[str | None] = mapped_column(String(60), nullable=True)
+
+
+class ModelRun(Base):
+    """One immutable batch run with full provenance."""
+
+    __tablename__ = "model_runs"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(20), index=True)
+    status: Mapped[str] = mapped_column(String(20))
+    model: Mapped[str] = mapped_column(String(60))
+    dataset_id: Mapped[str] = mapped_column(ForeignKey("datasets.id"))
+    cutoff_day: Mapped[date | None] = mapped_column(Date, nullable=True)
+    horizon_days: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    parent_forecast_run_id: Mapped[str | None] = mapped_column(
+        ForeignKey("model_runs.id"), nullable=True
+    )
+    parent_calibration_run_id: Mapped[str | None] = mapped_column(
+        ForeignKey("model_runs.id"), nullable=True
+    )
+    code_version: Mapped[str] = mapped_column(String(80))
+    config: Mapped[dict[str, Any]] = mapped_column(JSON)
+    metrics: Mapped[dict[str, Any]] = mapped_column(JSON)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    finished_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class SeriesFit(Base):
+    """Per-series state of a forecast run: segment at the cutoff and fitted parameters."""
+
+    __tablename__ = "series_fits"
+
+    model_run_id: Mapped[str] = mapped_column(ForeignKey("model_runs.id"), primary_key=True)
+    series_id: Mapped[str] = mapped_column(ForeignKey("series.id"), primary_key=True)
+    segment: Mapped[str] = mapped_column(String(20))
+    adi: Mapped[float | None] = mapped_column(Float, nullable=True)
+    cv2: Mapped[float | None] = mapped_column(Float, nullable=True)
+    params: Mapped[dict[str, Any]] = mapped_column(JSON)
+
+
+class Forecast(Base):
+    """A daily point forecast from a forecast run (h = 1 is the day after the cutoff)."""
+
+    __tablename__ = "forecasts"
+
+    model_run_id: Mapped[str] = mapped_column(ForeignKey("model_runs.id"), primary_key=True)
+    series_id: Mapped[str] = mapped_column(ForeignKey("series.id"), primary_key=True)
+    h: Mapped[int] = mapped_column(Integer, primary_key=True)
+    day: Mapped[date] = mapped_column(Date)
+    mean: Mapped[float] = mapped_column(Float)
+
+
+class CalibrationEntry(Base):
+    """A supported (model, segment, lead time, service level) with its validation status."""
+
+    __tablename__ = "calibration_entries"
+    __table_args__ = (
+        UniqueConstraint("model_run_id", "model", "segment", "lead_time_days", "service_level"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    model_run_id: Mapped[str] = mapped_column(ForeignKey("model_runs.id"))
+    model: Mapped[str] = mapped_column(String(60))
+    segment: Mapped[str] = mapped_column(String(20))
+    lead_time_days: Mapped[int] = mapped_column(Integer)
+    review_days: Mapped[int] = mapped_column(Integer)
+    service_level: Mapped[float] = mapped_column(Float)
+    error_quantile: Mapped[float] = mapped_column(Float)
+    status: Mapped[str] = mapped_column(String(20))
+    overall_coverage: Mapped[float | None] = mapped_column(Float, nullable=True)
+    segment_coverage: Mapped[float | None] = mapped_column(Float, nullable=True)
+    n_calibration_windows: Mapped[int] = mapped_column(Integer)
+
+
+class InventorySnapshot(Base):
+    """An append-only stock position; the newest per series is current."""
+
+    __tablename__ = "inventory_snapshots"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    series_id: Mapped[str] = mapped_column(ForeignKey("series.id"), index=True)
+    on_hand: Mapped[float] = mapped_column(Float)
+    on_order: Mapped[float] = mapped_column(Float)
+    source: Mapped[str] = mapped_column(String(40))
+    as_of_day: Mapped[date] = mapped_column(Date)
+    note: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class Recommendation(Base):
+    """A batch-computed order recommendation with its full breakdown."""
+
+    __tablename__ = "recommendations"
+
+    model_run_id: Mapped[str] = mapped_column(ForeignKey("model_runs.id"), primary_key=True)
+    series_id: Mapped[str] = mapped_column(ForeignKey("series.id"), primary_key=True)
+    lead_time_days: Mapped[int] = mapped_column(Integer, primary_key=True)
+    service_level: Mapped[float] = mapped_column(Float, primary_key=True)
+    inventory_snapshot_id: Mapped[int] = mapped_column(ForeignKey("inventory_snapshots.id"))
+    calibration_entry_id: Mapped[int] = mapped_column(ForeignKey("calibration_entries.id"))
+    review_days: Mapped[int] = mapped_column(Integer)
+    case_pack: Mapped[int] = mapped_column(Integer)
+    segment: Mapped[str] = mapped_column(String(20))
+    calibration_status: Mapped[str] = mapped_column(String(20))
+    expected_demand_lead_time: Mapped[float] = mapped_column(Float)
+    expected_demand_protection_window: Mapped[float] = mapped_column(Float)
+    safety_stock: Mapped[float] = mapped_column(Float)
+    order_up_to_level: Mapped[float] = mapped_column(Float)
+    inventory_position: Mapped[float] = mapped_column(Float)
+    order_quantity_raw: Mapped[float] = mapped_column(Float)
+    order_quantity: Mapped[float] = mapped_column(Float)
+    days_of_cover: Mapped[float | None] = mapped_column(Float, nullable=True)
+    breakdown: Mapped[dict[str, Any]] = mapped_column(JSON)
+
+
+IMMUTABLE: tuple[type[Base], ...] = (
+    ModelRun,
+    SeriesFit,
+    Forecast,
+    CalibrationEntry,
+    Recommendation,
+    InventorySnapshot,
+)
+
+
+class ImmutableRecordError(RuntimeError):
+    """An attempt to change or delete a run, a run's output or a stock snapshot."""
+
+
+def _refuse(mapper: Mapper[Any], connection: Any, target: Any) -> None:
+    raise ImmutableRecordError(f"{type(target).__name__} rows are immutable once written")
+
+
+for _model in IMMUTABLE:
+    event.listen(_model, "before_update", _refuse)
+    event.listen(_model, "before_delete", _refuse)
