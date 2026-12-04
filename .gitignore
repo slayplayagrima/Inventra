@@ -37,3 +37,6 @@ node_modules/
 
 # macOS
 .DS_Store
+
+# Trained model artefacts (never committed)
+artifacts/
