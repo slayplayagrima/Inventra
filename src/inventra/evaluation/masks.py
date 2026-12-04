@@ -10,7 +10,8 @@ after the cutoff. This module therefore splits the job:
   Forecasters never see them.
 
 No flag is ever a forecasting feature: `history_frame` hands forecasters a `target` column
-(sales, or missing on masked training days) and no flag columns, and `assert_no_flag_columns`
+(sales, or missing on masked training days), `observed_sales` (raw recorded sales, used only
+to build features) and no flag columns, and `assert_no_flag_columns`
 guards every frame passed to a forecaster.
 """
 
@@ -75,15 +76,20 @@ def fold_masks(
 
 
 def history_frame(train: pd.DataFrame, masks: FoldMasks) -> pd.DataFrame:
-    """Training rows as forecasters see them: no flags, `sales` replaced by `target`.
+    """Training rows as forecasters see them: no flags; `sales` becomes two columns.
 
-    `target` is float32 sales with masked days set to missing, so a forecaster can skip them
-    without seeing why they were masked.
+    - `target`: float32 sales with masked days set to missing. Models that learn from demand
+      levels use it, so masked days are skipped (or, for supervised models, dropped as targets).
+    - `observed_sales`: the raw recorded sales up to the cutoff, unmasked. Feature builders use
+      it, so every feature can be recomputed from what was recorded at any earlier origin, with
+      no dependence on masks derived from later days.
     """
     history = strip_flags(train)
-    target = history["sales"].to_numpy(dtype=np.float32).copy()
+    raw = history["sales"].to_numpy(dtype=np.float32)
+    target = raw.copy()
     target[masks.train_unavailable] = np.nan
     history = history.drop(columns=["sales"])
     history["target"] = target
+    history["observed_sales"] = raw
     assert_no_flag_columns(history, "forecaster history")
     return history
