@@ -14,7 +14,7 @@ DeepAR) under rolling-origin backtests, then turns calibrated forecasts into reo
 | 2 | Backtest harness (folds, per-fold masks and segments, metrics, naive and seasonal-naive references) | Implemented, tested locally |
 | 3 | Baseline forecasters (Croston, SBA, TSB; negative-binomial intervals; per-segment tuning; [results](docs/results/baselines.md)) | Implemented, tested locally |
 | 4 | Kalman filter (LL, LL+S7, LLT; retained under the agreed rule, [results](docs/results/kalman.md)) | Implemented, tested locally |
-| 5 | LightGBM and leakage-safe features | Planned |
+| 5 | LightGBM and leakage-safe features (retained for smooth series only; [results](docs/results/lightgbm.md)) | Implemented, tested locally |
 | 6 | DeepAR (optional) | Planned |
 | 7 | Inventory optimisation and explanations | Planned |
 | 8 | Full-stack application | Planned |
