@@ -286,3 +286,9 @@ These points come from the Step 5 engineering review and qualify everything in
 For the first hosted version, Kalman remains the universal default model. LightGBM for smooth
 series stays an opt-in candidate, activated only through a single model-selection layer, never
 hardcoded across the API.
+
+## Inventory (Step 6)
+
+Lead-time demand calibration, replenishment policies and the simulated replay are documented
+in [inventory.md](inventory.md). Forecast accuracy (this document) and inventory outcomes are
+evaluated separately.

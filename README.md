@@ -16,7 +16,7 @@ DeepAR) under rolling-origin backtests, then turns calibrated forecasts into reo
 | 4 | Kalman filter (LL, LL+S7, LLT; retained under the agreed rule, [results](docs/results/kalman.md)) | Implemented, tested locally |
 | 5 | LightGBM and leakage-safe features (retained for smooth series only; [results](docs/results/lightgbm.md)) | Implemented, tested locally |
 | 6 | DeepAR (optional) | Planned |
-| 7 | Inventory optimisation and explanations | Planned |
+| 7 | Inventory optimisation (lead-time calibration, order-up-to policy, SIMULATED replay; [results](docs/results/inventory.md)) | Implemented, tested locally |
 | 8 | Full-stack application | Planned |
 | 9 | Visual stock-taking (SAM 3) | Planned |
 | 10 | Invoice extraction | Planned |
@@ -94,6 +94,17 @@ See [docs/evaluation.md](docs/evaluation.md) and the measured results in
   folds.
 
 Details: [docs/evaluation.md](docs/evaluation.md#interpretation-and-limits-of-the-step-5-results).
+
+## Inventory recommendations
+
+```bash
+uv run python -m inventra.inventory.study \
+  --panel data/processed/m5_panel_<hash12>.parquet --report docs/results/inventory.md
+```
+
+This calibrates lead-time demand uncertainty on the tuning folds, validates it on the test
+folds and replays the order-up-to policy over 168 days. **Inventory outcomes are simulated**;
+daily forecast bands are never used as safety stock. See [docs/inventory.md](docs/inventory.md).
 
 ## Data
 
