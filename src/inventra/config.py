@@ -24,6 +24,8 @@ class Settings(BaseSettings):
 
     data_dir: Path = Path("data")
     log_level: str = "INFO"
+    database_url: str = "sqlite:///data/inventra.db"
+    artifacts_dir: Path = Path("artifacts")
 
     @field_validator("log_level")
     @classmethod
