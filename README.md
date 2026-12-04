@@ -75,6 +75,26 @@ uv run python -m inventra.evaluation.backtest \
 See [docs/evaluation.md](docs/evaluation.md) and the measured results in
 [docs/results/baselines.md](docs/results/baselines.md).
 
+### Current model status
+
+- **Default model:** Kalman (local level + weekly seasonal) is the default forecaster for
+  every segment.
+- **LightGBM:** an opt-in candidate for smooth series only. Its advantage there is modest
+  (MASE 0.757 vs 0.772), and it shows no clear difference elsewhere (worse on intermittent
+  series).
+- **Features:** about 90% of LightGBM's split gain comes from long rolling-average features,
+  not calendar, event or price effects.
+- **Bands:** daily quantile bands from any model are **not inventory-ready**, especially for
+  intermittent demand.
+- **Tuning:** low tuning sensitivity across the four tested LightGBM configurations is not
+  evidence of global optimality.
+- **Deployment:** SciPy is a runtime dependency (via lightgbm); deployment compatibility is
+  still to be checked.
+- **Scope:** all measured results apply to the current 500-series sample and its six test
+  folds.
+
+Details: [docs/evaluation.md](docs/evaluation.md#interpretation-and-limits-of-the-step-5-results).
+
 ## Data
 
 The data layout and download steps are in [data/README.md](data/README.md). Dataset details
