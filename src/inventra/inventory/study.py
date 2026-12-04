@@ -825,11 +825,83 @@ def render(study: InventoryStudy, provenance: Mapping[str, str]) -> str:
     return "\n".join(lines)
 
 
+def calibration_export(study: InventoryStudy, dataset_hash: str) -> dict[str, Any]:
+    """Calibration entries for serving, each with an explicit validation status.
+
+    Only order-up-to windows (W = L + R) are exported, so a (model, segment, L, alpha) is
+    *supported* exactly when it appears here. Segment statuses come from the pre-declared rule.
+    The pooled "all" entry (the fallback for segments not seen in calibration) is judged on
+    overall coverage alone. Statuses are "validated", "not_validated" or "not_checked"; the last
+    applies to alpha values outside the checked set {0.90, 0.95}.
+    """
+    entries = []
+    verdicts: dict[tuple[str, int, float, str], dict[str, Any]] = {
+        (str(r["model"]), int(r["window"]), round(float(r["alpha"]), 4), str(r["segment"])): {
+            str(k): v for k, v in r.items()
+        }
+        for r in study.verdicts.to_dict("records")
+    }
+    primary = study.validation[
+        (study.validation["method"] == "empirical (primary)")
+        & (study.validation["segment"] == "all")
+    ]
+    overall: dict[tuple[str, int, float], float] = {
+        (str(r["model"]), int(r["window"]), round(float(r["alpha"]), 4)): float(r["coverage"])
+        for r in primary.to_dict("records")
+    }
+    order_up_to_windows = {lead + REVIEW: lead for lead in LEADS}
+    for record in study.calibration.to_dict("records"):
+        window = int(record["window"])
+        if window not in order_up_to_windows:
+            continue
+        alpha = round(float(record["alpha"]), 4)
+        model, segment = str(record["model"]), str(record["segment"])
+        cov_all = overall.get((model, window, alpha))
+        checked = any(np.isclose(alpha, a) for a in CHECK_ALPHAS)
+        if segment == lt.ALL_SEGMENTS:
+            segment_cov = cov_all
+            ok = cov_all is not None and abs(cov_all - alpha) <= TOL_OVERALL
+        else:
+            verdict = verdicts.get((model, window, alpha, segment))
+            segment_cov = float(verdict["segment_coverage"]) if verdict else None
+            ok = verdict is not None and verdict["status"] == "validated"
+        status = ("validated" if ok else "not_validated") if checked else "not_checked"
+        entries.append(
+            {
+                "model": model,
+                "segment": segment,
+                "lead_time_days": order_up_to_windows[window],
+                "review_days": REVIEW,
+                "window_days": window,
+                "service_level": alpha,
+                "error_quantile": float(record["q"]),
+                "status": status,
+                "overall_coverage": cov_all,
+                "segment_coverage": segment_cov,
+                "n_calibration_windows": int(record["n"]),
+            }
+        )
+    return {
+        "dataset_hash": dataset_hash,
+        "source": "inventra.inventory.study (tuning-fold calibration, test-fold validation)",
+        "rule": {
+            "overall_tolerance": TOL_OVERALL,
+            "segment_tolerance": TOL_SEGMENT,
+            "checked_service_levels": list(CHECK_ALPHAS),
+        },
+        "scope": "500-series M5 sample (CA_1, TX_1, WI_1); recorded (censored) sales as demand",
+        "entries": entries,
+    }
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the study and write the report."""
     parser = argparse.ArgumentParser(description="Run the Step 6 inventory study.")
     parser.add_argument("--panel", type=Path, required=True)
     parser.add_argument("--report", type=Path, default=Path("docs/results/inventory.md"))
+    parser.add_argument(
+        "--export-calibration", type=Path, help="also write the serving calibration JSON here"
+    )
     parser.add_argument("--bootstrap", type=int, default=2000)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args(argv)
@@ -856,6 +928,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     args.report.parent.mkdir(parents=True, exist_ok=True)
     args.report.write_text(render(study, provenance) + "\n")
     print(f"report: {args.report}")
+    if args.export_calibration:
+        exported = calibration_export(study, str(meta.get("dataset_hash", "unknown")))
+        args.export_calibration.parent.mkdir(parents=True, exist_ok=True)
+        args.export_calibration.write_text(json.dumps(exported, indent=2, sort_keys=True) + "\n")
+        print(f"calibration: {args.export_calibration}")
     print(study.comparisons.to_string(index=False))
     return 0
 
