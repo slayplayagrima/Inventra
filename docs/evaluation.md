@@ -191,3 +191,68 @@ The protocol is fixed before any test fold is scored.
    Croston-family method. The same bootstrap and fold rule as Step 3 apply.
 
 The measured results and the decision are in [results/kalman.md](results/kalman.md).
+
+## LightGBM forecaster (Step 5)
+
+### Harness change: raw sales for features
+
+Forecaster histories now carry two columns:
+
+- `target`: sales with masked training days set to missing. Models use it to skip, or drop,
+  masked targets.
+- `observed_sales`: the raw recorded sales up to the cutoff.
+
+Feature builders use only `observed_sales`, so each feature can be recomputed from what was
+recorded at its origin, with no dependence on masks derived from later days. Flags are still
+never passed to forecasters.
+
+### Features (`src/inventra/features/builder.py`)
+
+Each row is one series x origin o x horizon h (1..28), and the target is day o + h.
+
+- **Demand on days 1..o only:**
+  - the last 7 days;
+  - the last 4 values on the target's weekday, all on or before o;
+  - rolling means over 7, 28, 56, 112 and 364 days;
+  - a 28-day standard deviation;
+  - the share of selling days over 28 and 112 days;
+  - days since the last sale;
+  - ADI and CV².
+- **Known in advance for the target day:** weekday, day of month, month, ISO week, event name
+  and type, the SNAP flag for the series' state, and h.
+- **Price:** the last observed price on or before o, its ratio to the 364-day mean, and a
+  "changed in the last 28 days" flag.
+- **Ids:** store, department and category. Item id is excluded, as a future ablation.
+
+### Model (`src/inventra/models/lightgbm_model.py`)
+
+- **Training origins:** 52 weekly origins, T - 28 - 7k, so every target is on or before the
+  cutoff T. Masked targets are dropped.
+- **Early stopping:** trains on origins up to T - 56 and validates on origin T - 28 (the final
+  28 training days). It then refits on all origins with the best number of rounds.
+- **Point model:** Tweedie, with variance power 1.2.
+- **Quantiles:** one quantile model per p in {0.05, 0.25, 0.5, 0.75, 0.9, 0.95}, sorted so
+  they never cross and clipped at 0. These **daily bands are not inventory-ready**.
+- **Save/load:** `point.txt`, `q<p>.txt`, `schema.json` (feature order and category vocabularies)
+  and `metadata.json`. Loading refuses a schema that differs from the current builder.
+
+### Study (`src/inventra/models/lightgbm_study.py`)
+
+```bash
+uv run python -m inventra.models.lightgbm_study \
+  --panel data/processed/m5_panel_<hash12>.parquet --report docs/results/lightgbm.md \
+  --artifacts artifacts
+```
+
+- **Tuning folds only:**
+  - 4 configurations (num_leaves {31, 63} x min_data_in_leaf {100, 500}); the lowest overall
+    mean MASE wins;
+  - per segment, the strongest reference (seasonal naive, the best Croston-family method or
+    the selected Kalman variant) is chosen by tuning MASE.
+- **Test folds:** every model is scored on the same six quantiles, origins and masks.
+- **Retention:** LightGBM is retained in a segment only if it is "better" than that segment's
+  strongest reference on every primary metric (paired bootstrap and the majority-of-folds rule).
+- **App model:** `--artifacts` trains a model on all available days for the app, saved under
+  the git-ignored `artifacts/` folder.
+
+The measured results are in [results/lightgbm.md](results/lightgbm.md).

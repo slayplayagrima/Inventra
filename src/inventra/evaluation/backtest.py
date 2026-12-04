@@ -424,6 +424,7 @@ MODEL_CHOICES: tuple[str, ...] = (
     "kalman_ll",
     "kalman_ll_s7",
     "kalman_llt",
+    "lightgbm",
 )
 SUMMARY_COLUMNS: tuple[str, ...] = (
     "model",
@@ -512,6 +513,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             forecasters.append(NaiveForecaster())
         elif name == "seasonal_naive":
             forecasters.append(SeasonalNaiveForecaster())
+        elif name == "lightgbm":
+            from inventra.models.lightgbm_model import LightGBMForecaster
+
+            forecasters.append(LightGBMForecaster())
         elif name.startswith("kalman_"):
             variant = kalman.VARIANT_BY_NAME[name.removeprefix("kalman_")]
             forecasters.append(kalman.make_kalman(variant, args.kalman_intervals, name=name))

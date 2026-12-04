@@ -6,6 +6,7 @@ readme = "README.md"
 requires-python = ">=3.12,<3.13"
 license = "Apache-2.0"
 dependencies = [
+    "lightgbm>=4.7.0",
     "numpy>=2.5.5",
     "pandas>=3.1.2",
     "pandera>=0.36.0",
