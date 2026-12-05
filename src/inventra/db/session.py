@@ -9,7 +9,11 @@ from sqlalchemy.orm import Session, sessionmaker
 
 
 def make_engine(url: str) -> Engine:
-    """Create an engine. SQLite gets foreign-key enforcement turned on."""
+    """Create an engine. SQLite gets foreign-key enforcement and a 30 s lock wait.
+
+    The wait lets API reads and a background job's write share one SQLite file without
+    "database is locked" errors on short overlaps.
+    """
     engine = create_engine(url, future=True)
     if engine.dialect.name == "sqlite":
 
@@ -17,6 +21,7 @@ def make_engine(url: str) -> Engine:
         def _enable_foreign_keys(connection: Any, _: Any) -> None:
             cursor = connection.cursor()
             cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.execute("PRAGMA busy_timeout=30000")
             cursor.close()
 
     return engine

@@ -17,10 +17,10 @@ DeepAR) under rolling-origin backtests, then turns calibrated forecasts into reo
 | 5 | LightGBM and leakage-safe features (retained for smooth series only; [results](docs/results/lightgbm.md)) | Implemented, tested locally |
 | 6 | DeepAR (optional) | Planned |
 | 7 | Inventory optimisation (lead-time calibration, order-up-to policy, SIMULATED replay; [results](docs/results/inventory.md)) | Implemented, tested locally |
-| 8 | Full-stack application (7a: database and batch serving pipeline, [docs](docs/serving.md); API and UI planned) | In progress |
+| 8 | Full-stack application (7a: database and batch serving, [docs](docs/serving.md); 7b-lite: import/export API, [docs](docs/api.md); UI planned) | In progress |
 | 9 | Visual stock-taking (SAM 3) | Planned |
 | 10 | Invoice extraction | Planned |
-| 11 | Deployment | Planned |
+| 11 | Deployment (container and private Hugging Face Space guide written, [deploy/huggingface](deploy/huggingface/README.md); not deployed) | Planned |
 
 ## Setup (8 GB Mac)
 
@@ -117,6 +117,18 @@ uv run inventra-batch --database-url sqlite:///data/inventra.db all \
 This loads the validated panel into the product database and writes immutable, atomic model runs:
 calibration, Kalman forecasts and order-up-to recommendations, each with provenance. Stock is
 deterministic demo stock labelled "demo-simulated". See [docs/serving.md](docs/serving.md).
+
+## API
+
+```bash
+INVENTRA_API_KEY=<a long random string> uv run inventra-api
+```
+
+This serves the import/export API on port 8000, with interactive docs at `/docs`. Clients upload
+sales (with a required missing-day policy) and stock counts, run a background forecast job and
+download the order list and forecasts as CSV. Absent days are never silently treated as zero
+demand. Recommendations on data other than the M5 benchmark sample are labelled `transferred`
+(uncertainty not validated on that data). See [docs/api.md](docs/api.md).
 
 ## Data
 

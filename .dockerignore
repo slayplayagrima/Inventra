@@ -1,0 +1,9 @@
+# Allow-list: only what the image build needs. Data, artifacts, databases and secrets stay out.
+*
+!pyproject.toml
+!uv.lock
+!README.md
+!src/
+!docker/
+**/__pycache__
+**/*.pyc
