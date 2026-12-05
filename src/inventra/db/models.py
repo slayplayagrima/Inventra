@@ -1,5 +1,11 @@
 """Database schema (SQLAlchemy 2.0, portable across SQLite and PostgreSQL).
 
+Service levels are stored as integer basis points (`service_level_bp`, e.g. 9500 = 0.95) so
+that keys and API lookups never depend on floating-point equality. Daily sales may be missing:
+`units` is NULL exactly when `day_status` is one of the missing classes (pre-launch, store-wide
+gap, item gap, trailing gap), and such days are masked in fitting, never treated as zero.
+Immutability is enforced in the application (ORM events), not by the database itself.
+
 Three groups of tables:
 
 - **Reference data:** `datasets`, `stores`, `products`, `series`, `daily_sales`. Loaded from a
@@ -36,6 +42,10 @@ from sqlalchemy import (
 from sqlalchemy.orm import DeclarativeBase, Mapped, Mapper, mapped_column
 
 RUN_KINDS = ("forecast", "calibration", "recommendation")
+DAY_STATUSES = ("observed", "zero_filled", "prelaunch", "store_gap", "item_gap", "trailing_gap")
+MISSING_DAY_STATUSES = ("prelaunch", "store_gap", "item_gap", "trailing_gap")
+STOCK_SOURCES = ("demo-simulated", "manual", "import", "vision-confirmed", "invoice-confirmed")
+DATASET_ORIGINS = ("benchmark", "import", "calibration-reference")
 RUN_STATUSES = ("succeeded", "failed")
 CALIBRATION_STATUSES = ("validated", "not_validated", "not_checked")
 
@@ -52,10 +62,17 @@ class Dataset(Base):
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     source: Mapped[str] = mapped_column(String(200))
     n_series: Mapped[int] = mapped_column(Integer)
-    first_day: Mapped[date] = mapped_column(Date)
-    last_day: Mapped[date] = mapped_column(Date)
+    first_day: Mapped[date | None] = mapped_column(Date, nullable=True)
+    last_day: Mapped[date | None] = mapped_column(Date, nullable=True)
     scope_note: Mapped[str] = mapped_column(Text)
     loaded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    origin: Mapped[str] = mapped_column(String(30), server_default="benchmark")
+    missing_day_policy: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    closure_day_allowance: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    max_missing_share: Mapped[float | None] = mapped_column(Float, nullable=True)
+    column_mapping: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    gap_report: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    content_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
 
 class Store(Base):
@@ -96,7 +113,8 @@ class DailySales(Base):
     series_id: Mapped[str] = mapped_column(ForeignKey("series.id"), primary_key=True)
     day: Mapped[date] = mapped_column(Date, primary_key=True)
     d_num: Mapped[int] = mapped_column(Integer)
-    units: Mapped[int] = mapped_column(Integer)
+    units: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    day_status: Mapped[str] = mapped_column(String(20), server_default="observed")
     sell_price: Mapped[float | None] = mapped_column(Float, nullable=True)
     snap: Mapped[int] = mapped_column(Integer)
     event_name: Mapped[str | None] = mapped_column(String(60), nullable=True)
@@ -158,7 +176,14 @@ class CalibrationEntry(Base):
 
     __tablename__ = "calibration_entries"
     __table_args__ = (
-        UniqueConstraint("model_run_id", "model", "segment", "lead_time_days", "service_level"),
+        UniqueConstraint(
+            "model_run_id",
+            "model",
+            "segment",
+            "lead_time_days",
+            "service_level_bp",
+            name="uq_calibration_entry",
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -167,7 +192,7 @@ class CalibrationEntry(Base):
     segment: Mapped[str] = mapped_column(String(20))
     lead_time_days: Mapped[int] = mapped_column(Integer)
     review_days: Mapped[int] = mapped_column(Integer)
-    service_level: Mapped[float] = mapped_column(Float)
+    service_level_bp: Mapped[int] = mapped_column(Integer)
     error_quantile: Mapped[float] = mapped_column(Float)
     status: Mapped[str] = mapped_column(String(20))
     overall_coverage: Mapped[float | None] = mapped_column(Float, nullable=True)
@@ -198,7 +223,7 @@ class Recommendation(Base):
     model_run_id: Mapped[str] = mapped_column(ForeignKey("model_runs.id"), primary_key=True)
     series_id: Mapped[str] = mapped_column(ForeignKey("series.id"), primary_key=True)
     lead_time_days: Mapped[int] = mapped_column(Integer, primary_key=True)
-    service_level: Mapped[float] = mapped_column(Float, primary_key=True)
+    service_level_bp: Mapped[int] = mapped_column(Integer, primary_key=True)
     inventory_snapshot_id: Mapped[int] = mapped_column(ForeignKey("inventory_snapshots.id"))
     calibration_entry_id: Mapped[int] = mapped_column(ForeignKey("calibration_entries.id"))
     review_days: Mapped[int] = mapped_column(Integer)

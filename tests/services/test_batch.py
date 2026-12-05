@@ -8,6 +8,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 import pytest
+from pydantic import ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -18,6 +19,7 @@ from inventra.db.migrate import upgrade
 from inventra.db.models import (
     CalibrationEntry,
     DailySales,
+    Dataset,
     Forecast,
     InventorySnapshot,
     ModelRun,
@@ -30,6 +32,7 @@ from inventra.evaluation.segments import segments_at_cutoff
 from inventra.evaluation.splits import Fold
 from inventra.inventory.policy import recommend
 from inventra.models.kalman import make_kalman
+from inventra.models.selection import ModelSelection
 from inventra.services import batch
 
 HASH = "tinyhash"
@@ -108,7 +111,9 @@ def test_calibration_statuses_are_stored_per_setting(
     with factory() as session:
         entries = repository.calibration_entries(session, loaded["calibration"], "kalman_ll_s7")
     assert len(entries) == len(SEGMENTS) * 2 * 4
-    assert {(e.service_level, e.status) for e in entries} == set(STATUS.items())
+    assert {(e.service_level_bp, e.status) for e in entries} == {
+        (batch.to_bp(alpha), status) for alpha, status in STATUS.items()
+    }
     assert not any(e.lead_time_days == 5 for e in entries)
 
 
@@ -258,7 +263,7 @@ def test_recommendations_cover_supported_settings_with_parity(
         on_order=snap.on_order,
         lead_time=entry.lead_time_days,
         review=7,
-        service_level=entry.service_level,
+        service_level=entry.service_level_bp / 10_000,
     )
     assert sample.order_quantity == expected.order_quantity
     assert sample.safety_stock == pytest.approx(expected.safety_stock)
@@ -273,7 +278,7 @@ def test_recommendations_require_stock(
 ) -> None:
     """Without stock positions the run fails cleanly and writes no recommendations."""
     forecast_run = batch.run_forecast(factory, HASH, tiny_m5.config)
-    with pytest.raises(ValueError, match="no stock position"):
+    with pytest.raises(ValueError, match="stock position"):
         batch.run_recommendations(factory, forecast_run, loaded["calibration"])
     assert _count(factory, Recommendation) == 0
     assert _count(factory, ModelRun, kind="recommendation", status="failed") == 1
@@ -305,3 +310,142 @@ def test_cli_runs_the_whole_pipeline(
         kinds = sorted(r.kind for r in session.scalars(select(ModelRun)))
     assert kinds == ["calibration", "forecast", "recommendation"]
     assert summary["demo_stock_rows"] > 0
+
+
+def _with_missing_days(panel: pd.DataFrame) -> pd.DataFrame:
+    """The tiny panel with a 10-day item gap in the middle of the first series."""
+    out = panel.copy()
+    out["sales"] = out["sales"].astype("float64")
+    out["day_status"] = "observed"
+    first = out["id"].astype(str).iloc[0]
+    gap = (out["id"].astype(str) == first) & out["d_num"].between(60, 69)
+    out.loc[gap, "sales"] = np.nan
+    out.loc[gap, "day_status"] = "item_gap"
+    return out
+
+
+def test_missing_days_are_stored_as_null_and_read_back_as_nan(
+    factory: sessionmaker[Session], tiny_panel: pd.DataFrame
+) -> None:
+    """Missing days are never zero-filled: NULL units in the database, NaN in the panel."""
+    panel = _with_missing_days(tiny_panel)
+    batch.load_dataset(factory, panel, HASH, "tiny")
+    with factory() as session:
+        back = batch.panel_from_db(session, HASH)
+        assert batch.has_missing_days(session, HASH)
+    assert _count(factory, DailySales, day_status="item_gap") == 10
+    assert int(back["sales"].isna().sum()) == 10
+    assert set(back.loc[back["sales"].isna(), "day_status"]) == {"item_gap"}
+
+
+def test_forecast_masks_missing_days_and_refuses_lightgbm(
+    factory: sessionmaker[Session], tiny_panel: pd.DataFrame, tiny_m5: TinyM5
+) -> None:
+    """Kalman skips missing days (finite forecasts); LightGBM is refused for such datasets."""
+    batch.load_dataset(factory, _with_missing_days(tiny_panel), HASH, "tiny")
+    run_id = batch.run_forecast(factory, HASH, tiny_m5.config)
+    with factory() as session:
+        means = session.scalars(select(Forecast.mean).where(Forecast.model_run_id == run_id)).all()
+        run = session.get(ModelRun, run_id)
+    assert means and np.isfinite(means).all()
+    assert run is not None and run.metrics["gap_day_share"] > 0
+    with pytest.raises(ValueError, match="LightGBM is not supported"):
+        batch.run_forecast(
+            factory, HASH, tiny_m5.config, selection=ModelSelection(lightgbm_for_smooth=True)
+        )
+
+
+def _manual_stock(factory: sessionmaker[Session], series_id: str, as_of: date) -> None:
+    with factory() as session, session.begin():
+        session.add(
+            InventorySnapshot(
+                series_id=series_id,
+                on_hand=3.0,
+                on_order=0.0,
+                source="manual",
+                as_of_day=as_of,
+                note="test count",
+                created_at=batch._now(),
+            )
+        )
+
+
+def test_a_real_count_beats_demo_stock(
+    factory: sessionmaker[Session], loaded: dict[str, Any], tiny_panel: pd.DataFrame
+) -> None:
+    """A manual count wins over demo stock even when the demo row is newer or later-dated."""
+    series = sorted(tiny_panel["id"].astype(str).unique())
+    _manual_stock(factory, series[0], date(2000, 1, 1))
+    written = batch.seed_demo_stock(factory, HASH)
+    assert written == len(series) - 1
+    with factory() as session:
+        stock = repository.current_inventory(session)
+    assert stock[series[0]].source == "manual"
+    assert stock[series[1]].source == "demo-simulated"
+
+
+def test_series_without_stock_or_history_are_listed_not_recommended(
+    factory: sessionmaker[Session],
+    loaded: dict[str, Any],
+    tiny_panel: pd.DataFrame,
+    tiny_m5: TinyM5,
+) -> None:
+    """Partial stock is fine; series lacking stock or observed history are listed instead."""
+    series = sorted(tiny_panel["id"].astype(str).unique())
+    forecast_run = batch.run_forecast(factory, HASH, tiny_m5.config)
+    for series_id in series[:2]:
+        _manual_stock(factory, series_id, date(2016, 1, 1))
+    rec_run = batch.run_recommendations(factory, forecast_run, loaded["calibration"])
+    with factory() as session:
+        recs = repository.recommendations(session, rec_run)
+        run = session.get(ModelRun, rec_run)
+    assert {r.series_id for r in recs} == set(series[:2])
+    assert run is not None and run.metrics["no_stock_position"]["count"] == len(series) - 2
+    strict = batch.run_recommendations(
+        factory, forecast_run, loaded["calibration"], min_observed_days=10**6
+    )
+    with factory() as session:
+        assert repository.recommendations(session, strict) == []
+        strict_run = session.get(ModelRun, strict)
+    assert strict_run is not None
+    assert strict_run.metrics["insufficient_history"]["count"] == len(series)
+
+
+def test_calibration_from_another_dataset_is_labelled_transferred(
+    factory: sessionmaker[Session],
+    tiny_panel: pd.DataFrame,
+    tiny_m5: TinyM5,
+    tmp_path: Path,
+) -> None:
+    """Benchmark calibration applied to other data is "transferred", keeping the original status."""
+    batch.load_dataset(factory, tiny_panel, HASH, "tiny")
+    path = tmp_path / "benchmark.json"
+    path.write_text(json.dumps(calibration_payload("benchmarkhash")))
+    calibration = batch.import_calibration(factory, path)
+    forecast_run = batch.run_forecast(factory, HASH, tiny_m5.config)
+    batch.seed_demo_stock(factory, HASH)
+    rec_run = batch.run_recommendations(factory, forecast_run, calibration)
+    with factory() as session:
+        recs = repository.recommendations(session, rec_run)
+        reference = session.get(Dataset, "benchmarkhash")
+        cal_run = session.get(ModelRun, calibration)
+    assert reference is not None and reference.origin == "calibration-reference"
+    assert cal_run is not None and len(cal_run.config["source_sha256"]) == 64
+    assert {r.calibration_status for r in recs} == {"transferred"}
+    assert all("not validated on this dataset" in r.breakdown["warnings"][0] for r in recs)
+    assert {r.breakdown["calibration_status_on_benchmark"] for r in recs} == set(STATUS.values())
+
+
+def test_invalid_calibration_payload_is_refused(
+    factory: sessionmaker[Session], loaded: dict[str, Any], tmp_path: Path
+) -> None:
+    """Malformed exports fail validation inside the guard and are recorded as failed runs."""
+    payload = calibration_payload()
+    payload["entries"][0]["service_level"] = 1.5
+    path = tmp_path / "bad.json"
+    path.write_text(json.dumps(payload))
+    before = _count(factory, CalibrationEntry)
+    with pytest.raises(ValidationError):
+        batch.import_calibration(factory, path, HASH)
+    assert _count(factory, CalibrationEntry) == before
+    assert _count(factory, ModelRun, kind="calibration", status="failed") == 1

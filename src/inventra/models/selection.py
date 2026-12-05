@@ -47,6 +47,18 @@ class ModelSelection(BaseModel):
         """Distinct models needed to serve every segment."""
         return sorted({self.model_for(segment) for segment in (*SEGMENTS, "insufficient")})
 
+    def check_supported(self, *, has_missing_days: bool) -> None:
+        """Refuse model choices the data cannot support.
+
+        LightGBM builds lag and rolling features over a contiguous daily history and has not been
+        tested with masked missing days, so it is refused for datasets that have any.
+        """
+        if has_missing_days and "lightgbm" in self.models_in_use():
+            raise ValueError(
+                "LightGBM is not supported for datasets with missing days; "
+                "use the Kalman LL+S7 default"
+            )
+
     def save(self, path: Path) -> None:
         """Write the selection as JSON."""
         path.write_text(self.model_dump_json(indent=2) + "\n")
