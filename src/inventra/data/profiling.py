@@ -45,11 +45,15 @@ def classify(adi: NDArray[np.float64], cv2: NDArray[np.float64]) -> NDArray[np.s
     return np.where(invalid, "insufficient", labels)
 
 
-def profile_values(values: NDArray[np.integer], profile_end_day: int) -> pd.DataFrame:
+def profile_values(
+    values: NDArray[np.integer] | NDArray[np.floating], profile_end_day: int
+) -> pd.DataFrame:
     """Profile a (series x day) array of daily sales, using only the first `profile_end_day` days.
 
-    Returns one row per input row with `first_sale_day` (nullable Int16), `n_nonzero`,
-    `mean_sales`, `adi`, `cv2` and `pattern`.
+    Missing days (NaN) are excluded: they count neither as sales nor as zero-demand days, so ADI
+    and mean sales use observed days only. For complete data this is identical to the original
+    definition. Returns one row per input row with `first_sale_day` (nullable Int16),
+    `n_nonzero`, `mean_sales`, `adi`, `cv2` and `pattern`.
     """
     if values.ndim != 2:
         raise ValueError("values must be a 2-D (series x day) array")
@@ -58,14 +62,19 @@ def profile_values(values: NDArray[np.integer], profile_end_day: int) -> pd.Data
             f"profile_end_day={profile_end_day} is outside the {values.shape[1]} available days"
         )
     window = values[:, :profile_end_day].astype(np.float64)
-    nonzero = window > 0
+    observed = ~np.isnan(window)
+    nonzero = observed & (np.nan_to_num(window) > 0)
     n_nonzero = nonzero.sum(axis=1)
     has_sale = n_nonzero > 0
     first_index = np.where(has_sale, nonzero.argmax(axis=1), profile_end_day)
-    active_days = profile_end_day - first_index
+    observed_cum = np.concatenate(
+        [np.zeros((window.shape[0], 1)), np.cumsum(observed, axis=1)], axis=1
+    )
+    rows = np.arange(window.shape[0])
+    active_days = observed_cum[:, -1] - observed_cum[rows, first_index]
 
-    size_sum = window.sum(axis=1)
-    size_sq_sum = np.square(window).sum(axis=1)
+    size_sum = np.nansum(window, axis=1)
+    size_sq_sum = np.nansum(np.square(window), axis=1)
     enough = n_nonzero >= MIN_NONZERO
     with np.errstate(divide="ignore", invalid="ignore"):
         mean_size = size_sum / n_nonzero
