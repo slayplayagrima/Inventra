@@ -59,6 +59,14 @@ Dockerfile also runs on Render, Fly.io, Cloud Run or a plain Docker host.
   [docs/api.md](../../docs/api.md#jobs-single-process-only)).
 - **Memory:** the job's peak memory on the 500-series sample was 1.24 GiB on a Mac. The free
   tier's 16 GB is ample, but this has not been measured in the container.
-- **Docker:** not installed on the development Mac, so the image has not been built or
-  smoke-tested yet. Build it locally first with
+- **Docker:** not installed on the development Mac. The image is built and smoke-tested in CI
+  by the `docker` job in `.github/workflows/ci.yml`, on every push. The job checks:
+  - `/health` and `/ready`;
+  - 401 without the API key and 200 with it;
+  - the demo-reset notice;
+  - one sales import;
+  - the non-root user (uid 1000);
+  - the recorded build SHA.
+
+  Deploy only a commit whose `docker` job passed. To build locally instead:
   `docker build -t inventra . && docker run -e INVENTRA_API_KEY=… -p 7860:7860 inventra`.
