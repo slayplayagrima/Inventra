@@ -30,3 +30,79 @@ jobs:
 
       - name: Tests
         run: uv run pytest -m "not slow"
+
+  docker:
+    # Builds the production image and smoke-tests it: health, readiness, API-key auth, one sales
+    # import and the non-root user. The key is generated in the job; nothing is hardcoded.
+    needs: checks
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      BASE_URL: http://127.0.0.1:7860
+      BUILD_SHA: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build image
+        run: docker build --build-arg INVENTRA_BUILD_SHA="$BUILD_SHA" -t inventra:ci .
+
+      - name: Start container
+        run: |
+          KEY="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
+          echo "::add-mask::$KEY"
+          echo "INVENTRA_API_KEY=$KEY" >> "$GITHUB_ENV"
+          docker run -d --name inventra -e INVENTRA_API_KEY="$KEY" -p 7860:7860 inventra:ci
+
+      - name: Smoke test the API
+        run: |
+          set -euo pipefail
+          status() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
+          expect() {
+            if [ "$2" != "$3" ]; then echo "FAIL: $1 returned $2, expected $3"; exit 1; fi
+            echo "ok: $1 -> $2"
+          }
+          for _ in $(seq 1 60); do
+            curl -fsS "$BASE_URL/health" > /dev/null 2>&1 && break
+            sleep 1
+          done
+          expect "/health" "$(status "$BASE_URL/health")" 200
+          expect "/ready" "$(status "$BASE_URL/ready")" 200
+          expect "datasets without key" "$(status "$BASE_URL/api/v1/datasets")" 401
+          expect "datasets with key" \
+            "$(status -H "X-API-Key: $INVENTRA_API_KEY" "$BASE_URL/api/v1/datasets")" 200
+          curl -fsS "$BASE_URL/openapi.json" | grep -q "data resets" \
+            || { echo "FAIL: demo-reset notice missing from /openapi.json"; exit 1; }
+          echo "ok: demo-reset notice present"
+          SALES="${RUNNER_TEMP:-/tmp}/sales.csv"
+          python3 - "$SALES" <<'PY'
+          import datetime, sys
+          start = datetime.date(2024, 1, 1)
+          with open(sys.argv[1], "w") as out:
+              out.write("date,store_id,item_id,units\n")
+              for store in ("S1", "S2"):
+                  for item in ("A", "B"):
+                      for d in range(70):
+                          day = start + datetime.timedelta(days=d)
+                          out.write(f"{day.isoformat()},{store},{item},{(d * 7 + len(item)) % 5}\n")
+          PY
+          expect "sales import" "$(status -H "X-API-Key: $INVENTRA_API_KEY" \
+            -F "file=@$SALES;type=text/csv" -F missing_day_policy=zero \
+            "$BASE_URL/api/v1/imports/sales")" 201
+
+      - name: Check user and build provenance
+        run: |
+          set -euo pipefail
+          test "$(docker exec inventra id -u)" = "1000" || { echo "FAIL: not uid 1000"; exit 1; }
+          echo "ok: runs as uid 1000"
+          test "$(docker exec inventra printenv INVENTRA_BUILD_SHA)" = "$BUILD_SHA" \
+            || { echo "FAIL: INVENTRA_BUILD_SHA not set"; exit 1; }
+          echo "ok: INVENTRA_BUILD_SHA recorded"
+
+      - name: Container logs
+        if: always()
+        run: docker logs inventra || true
+
+      - name: Remove container
+        if: always()
+        run: docker rm -f inventra || true
