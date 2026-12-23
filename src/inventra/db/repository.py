@@ -1,6 +1,6 @@
 """Typed read helpers. Readers only ever see succeeded runs, which are complete by construction."""
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from inventra.db.models import (
@@ -29,15 +29,26 @@ def forecasts(session: Session, run_id: str, series_id: str) -> list[Forecast]:
 def current_inventory(
     session: Session, series_ids: list[str] | None = None
 ) -> dict[str, InventorySnapshot]:
-    """The newest snapshot per series (the current stock position)."""
-    newest = select(
-        InventorySnapshot.series_id, func.max(InventorySnapshot.id).label("id")
-    ).group_by(InventorySnapshot.series_id)
+    """The current stock position per series.
+
+    A real count (any source other than "demo-simulated") always beats demo stock, whatever
+    their order. Among snapshots of the same kind, the latest `as_of_day` wins, then the newest
+    row.
+    """
+    query = select(InventorySnapshot)
     if series_ids is not None:
-        newest = newest.where(InventorySnapshot.series_id.in_(series_ids))
-    ids = [row.id for row in session.execute(newest)]
-    snapshots = session.scalars(select(InventorySnapshot).where(InventorySnapshot.id.in_(ids)))
-    return {snap.series_id: snap for snap in snapshots}
+        query = query.where(InventorySnapshot.series_id.in_(series_ids))
+    best: dict[str, InventorySnapshot] = {}
+    for snap in session.scalars(query):
+        key = (snap.source != "demo-simulated", snap.as_of_day, snap.id)
+        current = best.get(snap.series_id)
+        if current is None or key > (
+            current.source != "demo-simulated",
+            current.as_of_day,
+            current.id,
+        ):
+            best[snap.series_id] = snap
+    return best
 
 
 def calibration_entries(session: Session, run_id: str, model: str) -> list[CalibrationEntry]:

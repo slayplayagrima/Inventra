@@ -1,13 +1,13 @@
-# Database and batch serving pipeline (Step 7a)
+# Database and batch serving pipeline (Step 7a, extended in 7b-lite)
 
 The product serves **precomputed, immutable model runs** from a database. Models are fitted in
-batch, and reads never trigger model fitting. Step 7b (the API) will read these tables; nothing
-in 7a is exposed over HTTP yet.
+batch, and reads never trigger model fitting. The HTTP API ([api.md](api.md)) reads these tables
+and starts batch jobs in the background.
 
 ## Data flow
 
 ```text
-prepared panel (Step 1) ──load──► datasets / stores / products / series / daily_sales
+prepared panel (Step 1) or client CSV import ──load──► datasets / stores / products / series / daily_sales
 Step 6 study ──export──► artifacts/inventory_calibration_<hash12>.json ──import──► calibration run
 daily_sales ≤ cutoff ──Kalman LL+S7 (models.selection default)──► forecast run
                                                     (series_fits + 28-day forecasts)
@@ -30,9 +30,15 @@ forecast run + calibration run + current stock ──order-up-to policy──►
   snapshot.
 - **Provenance on every run:**
   - the dataset hash;
-  - the code version (git commit, plus `-dirty` if the working tree had uncommitted changes, plus
-    the package version);
+  - the code version: the git commit of the package's repository, plus `-dirty` if tracked or
+    untracked files differ, plus the package version. In a container without git,
+    `INVENTRA_BUILD_SHA` is used.
+  - library versions (numpy, pandas, sqlalchemy, pydantic, pandera);
   - the model, configuration, cutoff and timings.
+  - Calibration runs also record the SHA-256 of the imported file, which is validated with
+    Pydantic before anything is written.
+- **Immutability is enforced in the application** (ORM events), not by the database. A raw SQL
+  `UPDATE` would bypass it.
 
 ## Calibration: supported versus validated
 
@@ -46,13 +52,40 @@ forecast run + calibration run + current stock ──order-up-to policy──►
 - **The "all" entry:** the pooled fallback for segments missing from calibration, judged on
   overall coverage alone.
 - **Warnings:** recommendations copy the status, plus a matching warning.
+- **Transferred:** when the calibration run belongs to a different dataset from the forecast
+  (any client import), every recommendation is labelled `transferred`. Its warning reads
+  "uncertainty calibrated on the M5 benchmark sample, not validated on this dataset". The
+  original status is kept in the breakdown.
+- **Service levels:** stored as integer basis points (`service_level_bp`, 0.95 → 9500), so keys
+  compare exactly. Migration 0002 converted existing rows.
 
-## Demo stock
+## Stock
 
-M5 has no stock data. The batch pipeline therefore writes **deterministic demo stock**: 7 days
-of each series' mean recorded daily sales over the last 28 days, rounded, with nothing on order.
-It has `source = "demo-simulated"` and a note saying it is not a real count. Real or manual
-counts, added later, are new snapshots and supersede it.
+- **Demo stock:** M5 has no stock data, so the batch pipeline writes **deterministic demo
+  stock**:
+  - 7 days of each series' mean recorded daily sales over the last 28 days (missing days
+    excluded), rounded, with nothing on order;
+  - `source = "demo-simulated"` and a note saying it is not a real count.
+- **Precedence:** a real count (manual, imported or confirmed) always beats demo stock,
+  whatever the order the rows were written in. Demo stock is never written for a series that
+  has a real count.
+- **Missing stock:** series without a stock position, or with fewer than `min_observed_days`
+  (56) observed days after launch, get no recommendation. They are listed in the run's metrics,
+  and in the order-list export with a reason.
+
+## Missing days
+
+Imported datasets can have missing days:
+
+- **Storage:** `daily_sales.units` is NULL, and `day_status` says why (`prelaunch`,
+  `store_gap`, `item_gap`, `trailing_gap`; `zero_filled` marks policy zeros).
+- **Fitting:** missing days are masked (unavailable), excluded from demand profiling, and they
+  break zero runs in the stockout heuristic.
+- **Models:** LightGBM is refused for datasets with missing days.
+- **Prices:** for datasets without any prices, the "unpriced" mask is not applied (it would mask
+  every day), and the forecast run records that.
+
+See [api.md](api.md#missing-days-the-policy-is-explicit).
 
 ## Running it
 
@@ -68,13 +101,16 @@ The calibration file comes from:
 uv run python -m inventra.inventory.study --panel … --export-calibration …
 ```
 
-Schema changes go through Alembic (`src/inventra/db/migrations`, revision 0001). Only portable
-SQLAlchemy types are used, and SQLite foreign keys are enforced.
+Schema changes go through Alembic (`src/inventra/db/migrations`, revisions 0001 and 0002). Only
+portable SQLAlchemy types are used. At runtime, SQLite foreign keys are enforced, with a 30 s
+lock wait. Migrations run with a plain engine, because SQLite table rebuilds need foreign keys
+off. `inventra-batch init-db` or `inventra-api` applies them.
 
 ## Scope and limits
 
-- **Data:** the M5 500-series sample (three stores; not population-weighted). Demo "today" is
-  the last data day, 2016-05-22.
+- **Data:**
+  - the M5 500-series sample (three stores; not population-weighted), or client imports;
+  - demo "today" is the last data day: 2016-05-22 for M5.
 - **Models:** only Kalman LL+S7 is served. LightGBM, SBA and the other models remain offline
   experiments.
 - **Forecast output:** point forecasts only. Daily bands are not stored or served, and safety

@@ -2,10 +2,10 @@
 falling back to `Settings().database_url` (INVENTRA_DATABASE_URL)."""
 
 from alembic import context
+from sqlalchemy import create_engine
 
 from inventra.config import Settings
 from inventra.db.models import Base
-from inventra.db.session import make_engine
 
 config = context.config
 url = config.get_main_option("sqlalchemy.url") or Settings().database_url
@@ -22,7 +22,9 @@ def run_migrations_offline() -> None:
 
 def run_migrations_online() -> None:
     """Apply migrations over a live connection."""
-    engine = make_engine(url)
+    # Plain engine: SQLite table rebuilds (batch mode) need foreign-key enforcement off during
+    # migrations, as Alembic recommends. The application engine keeps it on.
+    engine = create_engine(url)
     with engine.connect() as connection:
         context.configure(
             connection=connection, target_metadata=Base.metadata, render_as_batch=True

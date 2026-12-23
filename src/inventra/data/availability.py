@@ -11,7 +11,10 @@ mark days where a zero is likely NOT a demand signal. They never change `sales`.
   immediately BEFORE the run starts (post-launch days only), makes the run implausible:
   (1 - p) ** L < `stockout_prob_threshold`. A run with no prior post-launch day, or with p == 0,
   is not flagged. This is a heuristic with no ground truth.
-- `is_unavailable`: any of the three.
+- `is_unavailable`: any of the three, or a missing day (NaN sales in an imported dataset).
+
+Missing days are never treated as zero demand: they break zero runs (so they can neither create
+nor lengthen a probable-stockout run), and the selling-rate window counts observed days only.
 
 LEAKAGE WARNING: the stockout flag looks at the length of a whole zero run, including days after
 any forecast origin that falls inside the run. It may ONLY be used to mask evaluation targets
@@ -35,12 +38,14 @@ def probable_stockout_mask(
     threshold: float,
 ) -> NDArray[np.bool_]:
     """Flag the days of implausibly long post-launch zero runs in one series."""
-    positive = sales > 0
-    flags = np.zeros(sales.shape[0], dtype=bool)
+    values = np.asarray(sales, dtype=np.float64)
+    observed = ~np.isnan(values)
+    positive = observed & (np.nan_to_num(values) > 0)
+    flags = np.zeros(values.shape[0], dtype=bool)
     if not positive.any():
         return flags
     launch = int(positive.argmax())
-    zero = ~positive
+    zero = observed & ~positive
     zero[:launch] = False
     edges = np.diff(np.concatenate(([0], zero.astype(np.int8), [0])))
     starts = np.flatnonzero(edges == 1)
@@ -51,8 +56,9 @@ def probable_stockout_mask(
         return flags
     starts, ends, lengths = starts[long_runs], ends[long_runs], lengths[long_runs]
     cumulative = np.concatenate(([0], np.cumsum(positive)))
+    observed_cum = np.concatenate(([0], np.cumsum(observed)))
     window_start = np.maximum(starts - window_days, launch)
-    window_len = starts - window_start
+    window_len = observed_cum[starts] - observed_cum[window_start]
     window_hits = cumulative[starts] - cumulative[window_start]
     with np.errstate(divide="ignore", invalid="ignore"):
         rate = np.where(window_len > 0, window_hits / window_len, 0.0)
@@ -103,7 +109,8 @@ def add_availability_flags(panel: pd.DataFrame, config: PipelineConfig) -> pd.Da
     out["is_prelaunch"] = prelaunch.reshape(-1)
     out["is_unpriced"] = out["sell_price"].isna().to_numpy()
     out["is_probable_stockout"] = stockout.reshape(-1)
+    missing_day = np.isnan(out["sales"].to_numpy(dtype=np.float64))
     out["is_unavailable"] = (
-        out["is_prelaunch"] | out["is_unpriced"] | out["is_probable_stockout"]
+        out["is_prelaunch"] | out["is_unpriced"] | out["is_probable_stockout"] | missing_day
     ).astype(bool)
     return out

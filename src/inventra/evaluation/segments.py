@@ -22,10 +22,11 @@ SEGMENT_COLUMNS: tuple[str, ...] = ("id", "adi", "cv2", "segment")
 FOLD_SEGMENT_COLUMNS: tuple[str, ...] = ("id", "fold", "cutoff_day", "adi", "cv2", "segment")
 
 
-def sales_matrix(panel: pd.DataFrame) -> tuple[NDArray[np.str_], NDArray[np.int16]]:
+def sales_matrix(panel: pd.DataFrame) -> tuple[NDArray[np.str_], NDArray[np.float64]]:
     """Return (ids, sales) with sales shaped (series, day), day 1 in column 0.
 
-    Requires every series to cover the same contiguous days starting at day 1.
+    Requires every series to cover the same contiguous days starting at day 1. Missing days in
+    imported datasets are NaN and are excluded by the profiler.
     """
     ordered = panel.sort_values(["id", "d_num"], kind="stable")
     ids = ordered["id"].astype("str").to_numpy()
@@ -33,12 +34,12 @@ def sales_matrix(panel: pd.DataFrame) -> tuple[NDArray[np.str_], NDArray[np.int1
     unique_ids = pd.unique(ids)
     n_series = len(unique_ids)
     if n_series == 0:
-        return np.array([], dtype=str), np.zeros((0, 0), dtype=np.int16)
+        return np.array([], dtype=str), np.zeros((0, 0), dtype=np.float64)
     n_days, remainder = divmod(len(ordered), n_series)
     expected = np.tile(np.arange(1, n_days + 1), n_series)
     if remainder or not np.array_equal(days, expected):
         raise ValueError("panel must cover days 1..N for every series with no gaps")
-    sales = ordered["sales"].to_numpy(dtype=np.int16).reshape(n_series, n_days)
+    sales = ordered["sales"].to_numpy(dtype=np.float64).reshape(n_series, n_days)
     return unique_ids.astype(str), sales
 
 

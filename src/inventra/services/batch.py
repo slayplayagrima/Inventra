@@ -3,20 +3,24 @@
 Every run is written in **one transaction**: the `model_runs` row (already in its final
 "succeeded" state) and every row that references it. A reader therefore sees either the whole
 run or nothing. If anything fails, the transaction rolls back and a separate "failed" run is
-recorded with the error, and no partial output is kept. Runs are immutable afterwards (an
-ORM-level guard refuses updates and deletes).
+recorded with the error, and no partial output is kept. Runs are immutable afterwards. That is
+enforced in the application (ORM events), not by the database.
 
-Provenance on every run: dataset hash, code version (git commit, with "-dirty" when the
-working tree has uncommitted changes, plus the package version), model name, configuration,
-cutoff and parent runs.
+Provenance on every run: dataset hash, code version (git commit, plus "-dirty" when tracked or
+untracked files differ, falling back to INVENTRA_BUILD_SHA inside containers), library versions,
+model name, configuration, cutoff and parent runs.
 
-Scope: the 500-series M5 sample (three stores), with recorded (stockout-censored) sales as
-demand. Serving uses Kalman LL+S7, the default of `models.selection`. LightGBM and the other
-offline models are not served.
+Datasets are either the M5 benchmark sample or client imports. Imported datasets may contain
+missing days (NULL units with a `day_status`); these are masked in fitting and never treated as
+zero demand. Lead-time calibration was measured on the M5 sample. For any other dataset it is
+labelled "transferred": not validated on that data. Serving uses Kalman LL+S7, the default
+of `models.selection`; LightGBM and the other offline models are not served.
 """
 
 import argparse
+import hashlib
 import json
+import os
 import resource
 import subprocess
 import sys
@@ -25,11 +29,13 @@ import uuid
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import UTC, date, datetime, timedelta
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import insert, select
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -38,6 +44,7 @@ from inventra.config import PipelineConfig, Settings
 from inventra.db import repository
 from inventra.db.migrate import upgrade
 from inventra.db.models import (
+    CALIBRATION_STATUSES,
     CalibrationEntry,
     DailySales,
     Dataset,
@@ -62,32 +69,55 @@ HORIZON = 28
 REVIEW_DAYS = 7
 DEMO_STOCK_DAYS = 7
 DEMO_STOCK_WINDOW = 28
+MIN_OBSERVED_DAYS = 56
 SCOPE_NOTE = (
     "M5 Forecasting - Accuracy sample: 500 series from stores CA_1, TX_1 and WI_1, equal "
     "allocation per store x category x pattern stratum (not population-weighted); recorded "
     "sales are stockout-censored demand."
 )
 INSERT_CHUNK = 50_000
+LIBRARIES = ("numpy", "pandas", "sqlalchemy", "pydantic", "pandera")
+DEMO_SOURCE = "demo-simulated"
 
 
 def code_version() -> str:
-    """Git commit (with -dirty if the tree has changes) plus the package version."""
+    """Git commit of the package's repository (with -dirty on any change) plus package version.
+
+    Inside a container without git, INVENTRA_BUILD_SHA (set at build time) is used.
+    """
+    root = Path(inventra.__file__).resolve().parents[2]
     try:
         sha = subprocess.run(
-            ["git", "rev-parse", "--short=12", "HEAD"], capture_output=True, text=True, check=True
-        ).stdout.strip()
-        dirty = subprocess.run(
-            ["git", "status", "--porcelain", "--untracked-files=no"],
+            ["git", "-C", str(root), "rev-parse", "--short=12", "HEAD"],
             capture_output=True,
             text=True,
             check=True,
         ).stdout.strip()
-        return f"{sha}{'-dirty' if dirty else ''}+inventra-{inventra.__version__}"
+        dirty = subprocess.run(
+            ["git", "-C", str(root), "status", "--porcelain"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        label = f"{sha}{'-dirty' if dirty else ''}"
     except (OSError, subprocess.CalledProcessError):
-        return f"unknown+inventra-{inventra.__version__}"
+        label = os.environ.get("INVENTRA_BUILD_SHA", "unknown")
+    return f"{label}+inventra-{inventra.__version__}"
+
+
+def library_versions() -> dict[str, str]:
+    """Versions of the libraries that affect numerical results."""
+    out = {}
+    for name in LIBRARIES:
+        try:
+            out[name] = version(name)
+        except PackageNotFoundError:
+            out[name] = "missing"
+    return out
 
 
 def _now() -> datetime:
+    """Timezone-aware UTC now. SQLite returns stored values without a zone; they are UTC."""
     return datetime.now(UTC)
 
 
@@ -96,16 +126,23 @@ def _peak_rss_mib() -> float:
     return float(peak / 2**20 if sys.platform == "darwin" else peak / 2**10)
 
 
+def to_bp(service_level: float) -> int:
+    """Service level as integer basis points (0.95 -> 9500)."""
+    return round(service_level * 10_000)
+
+
 @contextmanager
 def _run_guard(
-    factory: sessionmaker[Session], failed_run: Callable[[str], ModelRun]
+    factory: sessionmaker[Session], failed_run: Callable[[str], ModelRun | None]
 ) -> Iterator[None]:
-    """On any error, record a failed run (in its own transaction) and re-raise."""
+    """On any error, record a failed run (in its own transaction) when possible, then re-raise."""
     try:
         yield
     except Exception as exc:
-        with transaction(factory) as session:
-            session.add(failed_run(f"{type(exc).__name__}: {exc}"))
+        record = failed_run(f"{type(exc).__name__}: {exc}")
+        if record is not None:
+            with transaction(factory) as session:
+                session.add(record)
         raise
 
 
@@ -113,9 +150,22 @@ def _run_guard(
 
 
 def load_dataset(
-    factory: sessionmaker[Session], panel: pd.DataFrame, dataset_hash: str, source: str
+    factory: sessionmaker[Session],
+    panel: pd.DataFrame,
+    dataset_hash: str,
+    source: str,
+    *,
+    origin: str = "benchmark",
+    metadata: dict[str, Any] | None = None,
 ) -> str:
-    """Load stores, products, series and daily sales for a validated panel (idempotent)."""
+    """Load stores, products, series and daily sales for a validated panel (idempotent).
+
+    `panel` needs id, item_id, dept_id, cat_id, store_id, state_id, d_num, date and sales;
+    optional sell_price, snap, event_name_1 and day_status. Missing days have NaN sales.
+    Stores and products are shared across datasets (inserted only if new); series ids must be
+    unique to the dataset.
+    """
+    meta = metadata or {}
     with transaction(factory) as session:
         if session.get(Dataset, dataset_hash) is not None:
             return dataset_hash
@@ -127,19 +177,39 @@ def load_dataset(
                 n_series=len(ids),
                 first_day=pd.Timestamp(panel["date"].min()).date(),
                 last_day=pd.Timestamp(panel["date"].max()).date(),
-                scope_note=SCOPE_NOTE,
+                scope_note=meta.get("scope_note", SCOPE_NOTE),
                 loaded_at=_now(),
+                origin=origin,
+                missing_day_policy=meta.get("missing_day_policy"),
+                closure_day_allowance=meta.get("closure_day_allowance"),
+                max_missing_share=meta.get("max_missing_share"),
+                column_mapping=meta.get("column_mapping"),
+                gap_report=meta.get("gap_report"),
+                content_sha256=meta.get("content_sha256"),
             )
         )
         stores = ids[["store_id", "state_id"]].astype(str).drop_duplicates("store_id")
-        session.execute(
-            insert(Store), [{"id": s, "state": t} for s, t in stores.itertuples(index=False)]
+        known_stores = set(
+            session.scalars(select(Store.id).where(Store.id.in_(stores["store_id"].tolist())))
         )
+        new_stores = [
+            {"id": s, "state": t}
+            for s, t in stores.itertuples(index=False)
+            if s not in known_stores
+        ]
+        if new_stores:
+            session.execute(insert(Store), new_stores)
         products = ids[["item_id", "dept_id", "cat_id"]].astype(str).drop_duplicates("item_id")
-        session.execute(
-            insert(Product),
-            [{"id": i, "dept_id": d, "cat_id": c} for i, d, c in products.itertuples(index=False)],
+        known_products = set(
+            session.scalars(select(Product.id).where(Product.id.in_(products["item_id"].tolist())))
         )
+        new_products = [
+            {"id": i, "dept_id": d, "cat_id": c}
+            for i, d, c in products.itertuples(index=False)
+            if i not in known_products
+        ]
+        if new_products:
+            session.execute(insert(Product), new_products)
         session.execute(
             insert(Series),
             [
@@ -152,29 +222,46 @@ def load_dataset(
                 for sid, r in ids.iterrows()
             ],
         )
-        frame = pd.DataFrame(
+        sales = pd.to_numeric(panel["sales"], errors="coerce").to_numpy(dtype=np.float64)
+        price = (
+            pd.to_numeric(panel["sell_price"], errors="coerce").to_numpy(dtype=np.float64)
+            if "sell_price" in panel
+            else np.full(len(panel), np.nan)
+        )
+        events = (
+            panel["event_name_1"].astype(object).to_numpy()
+            if "event_name_1" in panel
+            else np.full(len(panel), None, dtype=object)
+        )
+        status = (
+            panel["day_status"].astype(str).to_numpy()
+            if "day_status" in panel
+            else np.full(len(panel), "observed", dtype=object)
+        )
+        snap = panel["snap"].astype(int).to_numpy() if "snap" in panel else np.zeros(len(panel))
+        series_ids = panel["id"].astype(str).to_numpy()
+        days = pd.to_datetime(panel["date"]).dt.date.to_numpy()
+        d_nums = panel["d_num"].astype(int).to_numpy()
+        records = [
             {
-                "series_id": panel["id"].astype(str).to_numpy(),
-                "day": pd.to_datetime(panel["date"]).dt.date.to_numpy(),
-                "d_num": panel["d_num"].astype(int).to_numpy(),
-                "units": panel["sales"].astype(int).to_numpy(),
-                "sell_price": panel["sell_price"].astype(float).to_numpy(),
-                "snap": panel["snap"].astype(int).to_numpy(),
-                "event_name": panel["event_name_1"].astype(object).to_numpy(),
+                "series_id": series_ids[i],
+                "day": days[i],
+                "d_num": int(d_nums[i]),
+                "units": None if np.isnan(sales[i]) else int(sales[i]),
+                "sell_price": None if np.isnan(price[i]) else float(price[i]),
+                "snap": int(snap[i]),
+                "event_name": None if pd.isna(events[i]) else str(events[i]),
+                "day_status": str(status[i]),
             }
-        )
-        frame["sell_price"] = (
-            frame["sell_price"].astype(object).where(frame["sell_price"].notna(), None)
-        )
-        frame["event_name"] = frame["event_name"].where(frame["event_name"].notna(), None)
-        records = [{str(k): v for k, v in r.items()} for r in frame.to_dict("records")]
+            for i in range(len(panel))
+        ]
         for start in range(0, len(records), INSERT_CHUNK):
             session.execute(insert(DailySales), records[start : start + INSERT_CHUNK])
     return dataset_hash
 
 
 def panel_from_db(session: Session, dataset_id: str, cutoff: date | None = None) -> pd.DataFrame:
-    """Rebuild a panel-shaped frame (days up to `cutoff`) from the database."""
+    """Rebuild a panel-shaped frame (days up to `cutoff`); missing days have NaN sales."""
     query = (
         select(
             DailySales.series_id,
@@ -183,6 +270,7 @@ def panel_from_db(session: Session, dataset_id: str, cutoff: date | None = None)
             DailySales.units,
             DailySales.sell_price,
             DailySales.snap,
+            DailySales.day_status,
             Series.store_id,
             Store.state,
             Product.dept_id,
@@ -206,6 +294,7 @@ def panel_from_db(session: Session, dataset_id: str, cutoff: date | None = None)
             "sales",
             "sell_price",
             "snap",
+            "day_status",
             "store_id",
             "state_id",
             "dept_id",
@@ -214,60 +303,144 @@ def panel_from_db(session: Session, dataset_id: str, cutoff: date | None = None)
         ],
     )
     frame["date"] = pd.to_datetime(frame["date"]).astype("datetime64[ns]")
-    frame["sales"] = frame["sales"].astype(np.int16)
-    frame["sell_price"] = frame["sell_price"].astype("float32")
+    frame["sales"] = pd.to_numeric(frame["sales"], errors="coerce").astype("float64")
+    frame["sell_price"] = pd.to_numeric(frame["sell_price"], errors="coerce").astype("float32")
     return frame.sort_values(["id", "d_num"], kind="stable").reset_index(drop=True)
+
+
+def has_missing_days(session: Session, dataset_id: str) -> bool:
+    """Whether any stored day of the dataset is missing (NULL units)."""
+    query = (
+        select(DailySales.series_id)
+        .join(Series, Series.id == DailySales.series_id)
+        .where(Series.dataset_id == dataset_id, DailySales.units.is_(None))
+        .limit(1)
+    )
+    return session.execute(query).first() is not None
 
 
 # --- calibration -----------------------------------------------------------------------------
 
 
-def import_calibration(factory: sessionmaker[Session], path: Path, dataset_id: str) -> str:
-    """Import a calibration export as an immutable calibration run."""
-    started = _now()
-    payload = json.loads(path.read_text())
-    run_id = str(uuid.uuid4())
-    models = sorted({entry["model"] for entry in payload["entries"]})
-    config = {
-        "source_file": path.name,
-        "source": payload.get("source"),
-        "rule": payload.get("rule"),
-    }
+class CalibrationRecord(BaseModel):
+    """One calibration entry as exported by the Step 6 study."""
 
-    def failed(error: str) -> ModelRun:
+    model_config = ConfigDict(extra="ignore")
+
+    model: str = Field(min_length=1, max_length=60)
+    segment: str = Field(min_length=1, max_length=20)
+    lead_time_days: int = Field(ge=0, le=365)
+    review_days: int = Field(ge=1, le=365)
+    service_level: float = Field(gt=0.0, lt=1.0)
+    error_quantile: float
+    status: Literal["validated", "not_validated", "not_checked"]
+    overall_coverage: float | None = None
+    segment_coverage: float | None = None
+    n_calibration_windows: int = Field(ge=0)
+
+
+class CalibrationPayload(BaseModel):
+    """A calibration export file."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    dataset_hash: str = Field(min_length=1, max_length=64)
+    source: str | None = None
+    rule: dict[str, Any] | None = None
+    scope: str | None = None
+    entries: list[CalibrationRecord] = Field(min_length=1)
+
+
+def import_calibration(
+    factory: sessionmaker[Session], path: Path, dataset_id: str | None = None
+) -> str:
+    """Import a calibration export file (see `import_calibration_bytes`)."""
+    return import_calibration_bytes(factory, path.read_bytes(), path.name, dataset_id)
+
+
+def import_calibration_bytes(
+    factory: sessionmaker[Session], raw: bytes, name: str, dataset_id: str | None = None
+) -> str:
+    """Import a validated calibration export as an immutable calibration run.
+
+    The run belongs to the dataset the calibration was measured on (the export's
+    `dataset_hash`). If that dataset is not loaded, a "calibration-reference" dataset record is
+    created for it. Passing `dataset_id` asserts which dataset is expected. The file's SHA-256
+    is recorded in the run configuration.
+    """
+    started = _now()
+    run_id = str(uuid.uuid4())
+    state: dict[str, Any] = {"dataset": None, "config": {"source_file": name}}
+
+    def failed(error: str) -> ModelRun | None:
+        if state["dataset"] is None:
+            return None
         return ModelRun(
             id=str(uuid.uuid4()),
             kind="calibration",
             status="failed",
-            model=",".join(models),
-            dataset_id=dataset_id,
+            model="unknown",
+            dataset_id=state["dataset"],
             code_version=code_version(),
-            config=config,
+            config=state["config"],
             metrics={},
             error=error,
             started_at=started,
             finished_at=_now(),
         )
 
+    with factory() as session:
+        if dataset_id is not None and session.get(Dataset, dataset_id) is not None:
+            state["dataset"] = dataset_id
+
     with _run_guard(factory, failed):
-        if payload.get("dataset_hash") != dataset_id:
+        state["config"]["source_sha256"] = hashlib.sha256(raw).hexdigest()
+        payload = CalibrationPayload.model_validate_json(raw)
+        if dataset_id is not None and payload.dataset_hash != dataset_id:
             raise ValueError("calibration export was produced for a different dataset")
+        keys = {
+            (e.model, e.segment, e.lead_time_days, to_bp(e.service_level)) for e in payload.entries
+        }
+        if len(keys) != len(payload.entries):
+            raise ValueError("calibration export has duplicate (model, segment, L, alpha) entries")
+        models = sorted({e.model for e in payload.entries})
+        config = {
+            **state["config"],
+            "source": payload.source,
+            "rule": payload.rule,
+            "libraries": library_versions(),
+        }
         with transaction(factory) as session:
+            if session.get(Dataset, payload.dataset_hash) is None:
+                session.add(
+                    Dataset(
+                        id=payload.dataset_hash,
+                        source="calibration reference (dataset not loaded)",
+                        n_series=0,
+                        first_day=None,
+                        last_day=None,
+                        scope_note=payload.scope or "",
+                        loaded_at=_now(),
+                        origin="calibration-reference",
+                    )
+                )
+                session.flush()
             session.add(
                 ModelRun(
                     id=run_id,
                     kind="calibration",
                     status="succeeded",
                     model=",".join(models),
-                    dataset_id=dataset_id,
+                    dataset_id=payload.dataset_hash,
                     code_version=code_version(),
                     config=config,
                     metrics={
-                        "n_entries": len(payload["entries"]),
-                        "status_counts": pd.Series([e["status"] for e in payload["entries"]])
-                        .value_counts()
-                        .to_dict(),
-                        "scope": payload.get("scope"),
+                        "n_entries": len(payload.entries),
+                        "status_counts": {
+                            s: sum(e.status == s for e in payload.entries)
+                            for s in CALIBRATION_STATUSES
+                        },
+                        "scope": payload.scope,
                     },
                     started_at=started,
                     finished_at=_now(),
@@ -279,24 +452,33 @@ def import_calibration(factory: sessionmaker[Session], path: Path, dataset_id: s
                 [
                     {
                         "model_run_id": run_id,
-                        "model": e["model"],
-                        "segment": e["segment"],
-                        "lead_time_days": int(e["lead_time_days"]),
-                        "review_days": int(e["review_days"]),
-                        "service_level": float(e["service_level"]),
-                        "error_quantile": float(e["error_quantile"]),
-                        "status": e["status"],
-                        "overall_coverage": e.get("overall_coverage"),
-                        "segment_coverage": e.get("segment_coverage"),
-                        "n_calibration_windows": int(e["n_calibration_windows"]),
+                        "model": e.model,
+                        "segment": e.segment,
+                        "lead_time_days": e.lead_time_days,
+                        "review_days": e.review_days,
+                        "service_level_bp": to_bp(e.service_level),
+                        "error_quantile": e.error_quantile,
+                        "status": e.status,
+                        "overall_coverage": e.overall_coverage,
+                        "segment_coverage": e.segment_coverage,
+                        "n_calibration_windows": e.n_calibration_windows,
                     }
-                    for e in payload["entries"]
+                    for e in payload.entries
                 ],
             )
     return run_id
 
 
 # --- forecasting -----------------------------------------------------------------------------
+
+
+def _observed_days_after_launch(panel: pd.DataFrame) -> pd.Series:
+    """Per series: observed (non-missing) days from the first sale to the end."""
+    ordered = panel.sort_values(["id", "d_num"], kind="stable")
+    ids = ordered["id"].astype(str)
+    sales = ordered["sales"].astype("float64")
+    launched = (sales.fillna(0) > 0).astype(np.int64).groupby(ids).cumsum() > 0
+    return (launched & sales.notna()).groupby(ids).sum().astype(int)
 
 
 def run_forecast(
@@ -308,6 +490,8 @@ def run_forecast(
 ) -> str:
     """Fit the served model on all history up to `cutoff` and store 28-day forecasts."""
     selection = selection or ModelSelection()
+    with factory() as session:
+        selection.check_supported(has_missing_days=has_missing_days(session, dataset_id))
     if selection.models_in_use() != ["kalman_ll_s7"]:
         raise NotImplementedError("batch serving currently supports only the Kalman LL+S7 default")
     started = _now()
@@ -317,11 +501,13 @@ def run_forecast(
         "selection": selection.model_dump(),
         "variant": "ll_s7",
         "intervals": "none stored (daily bands are not served as safety stock)",
+        "missing_days": "masked in fitting, never treated as zero demand",
         "stockout_mask": {
             "min_run": config.stockout_min_run,
             "prob_threshold": config.stockout_prob_threshold,
             "window_days": config.rate_window_days,
         },
+        "libraries": library_versions(),
     }
 
     def failed(error: str) -> ModelRun:
@@ -350,16 +536,26 @@ def run_forecast(
         cutoff_num = int(panel["d_num"].max())
         fold = Fold("serve", "test", cutoff_num)
         flags = training_flags(panel, fold, config)
+        unavailable = flags["is_unavailable"].to_numpy(dtype=bool)
+        if panel["sell_price"].isna().all():
+            # No prices in the dataset: "unpriced" says nothing about availability here.
+            unavailable = (
+                flags["is_prelaunch"].to_numpy(dtype=bool)
+                | flags["is_probable_stockout"].to_numpy(dtype=bool)
+                | flags["sales"].isna().to_numpy()
+            )
+            run_config["unpriced_mask"] = "not applied (dataset has no prices)"
         masks = FoldMasks(
-            train_unavailable=flags["is_unavailable"].to_numpy(dtype=bool),
+            train_unavailable=unavailable,
             train_probable_stockout=flags["is_probable_stockout"].to_numpy(dtype=bool),
             test_unavailable=np.zeros(0, dtype=bool),
         )
-        history = history_frame(panel, masks)
+        history = history_frame(panel.drop(columns=["day_status"]), masks)
         model = make_kalman("ll_s7", "empirical").fit_for(history, run_id)
         means, _ = forecast_moments(model, HORIZON)
         point = np.clip(means, 0.0, None)
         segments = segments_at_cutoff(panel, cutoff_num).set_index("id")
+        observed_days = _observed_days_after_launch(panel)
         days = [last_day + timedelta(days=h) for h in range(1, HORIZON + 1)]
         fit_rows: list[dict[str, Any]] = []
         forecast_rows: list[dict[str, Any]] = []
@@ -377,6 +573,7 @@ def run_forecast(
                         "ratio_seasonal": float(model.ratios[i, 1]),
                         "sigma2": float(model.sigma2[i]),
                         "n_likelihood_days": int(model.n_used[i]),
+                        "observed_days_after_launch": int(observed_days.get(str(series_id), 0)),
                     },
                 }
             )
@@ -394,7 +591,14 @@ def run_forecast(
             "n_series": len(model.ids),
             "n_forecast_rows": len(forecast_rows),
             "masked_training_share": round(float(masks.train_unavailable.mean()), 6),
-            "segment_counts": segments["segment"].astype(str).value_counts().to_dict(),
+            "gap_day_share": round(
+                float(panel["day_status"].isin(("store_gap", "item_gap", "trailing_gap")).mean()),
+                6,
+            ),
+            "prelaunch_day_share": round(float((panel["day_status"] == "prelaunch").mean()), 6),
+            "segment_counts": {
+                str(k): int(v) for k, v in segments["segment"].astype(str).value_counts().items()
+            },
             "runtime_seconds": round(time.perf_counter() - clock, 2),
             "peak_rss_mib": round(_peak_rss_mib(), 1),
         }
@@ -421,43 +625,61 @@ def run_forecast(
     return run_id
 
 
-# --- demo stock ------------------------------------------------------------------------------
+# --- stock -----------------------------------------------------------------------------------
 
 
 def seed_demo_stock(factory: sessionmaker[Session], dataset_id: str) -> int:
-    """Deterministic, clearly labelled demo stock (not a real count). Idempotent per day."""
+    """Deterministic, clearly labelled demo stock (not a real count).
+
+    Idempotent per day, and never written for series that already have a real stock position
+    (manual, imported or confirmed), so demo stock cannot override a real count.
+    """
     with factory() as session:
         panel = panel_from_db(session, dataset_id)
+        if panel.empty:
+            return 0
         last_day = pd.Timestamp(panel["date"].max()).date()
         existing = session.scalars(
-            select(InventorySnapshot.id).where(
-                InventorySnapshot.source == "demo-simulated",
+            select(InventorySnapshot.id)
+            .join(Series, Series.id == InventorySnapshot.series_id)
+            .where(
+                Series.dataset_id == dataset_id,
+                InventorySnapshot.source == DEMO_SOURCE,
                 InventorySnapshot.as_of_day == last_day,
             )
         ).first()
+        real = set(
+            session.scalars(
+                select(InventorySnapshot.series_id)
+                .join(Series, Series.id == InventorySnapshot.series_id)
+                .where(Series.dataset_id == dataset_id, InventorySnapshot.source != DEMO_SOURCE)
+            )
+        )
     if existing is not None:
         return 0
     recent = panel[panel["date"] > panel["date"].max() - pd.Timedelta(days=DEMO_STOCK_WINDOW)]
     mean = recent.groupby("id")["sales"].mean()
     note = (
         f"Deterministic demo stock, not a real count: {DEMO_STOCK_DAYS} days of mean daily "
-        f"recorded sales over the {DEMO_STOCK_WINDOW} days to {last_day.isoformat()}, rounded; "
-        "nothing on order."
+        f"recorded sales over the {DEMO_STOCK_WINDOW} days to {last_day.isoformat()} "
+        "(missing days excluded), rounded; nothing on order."
     )
     rows = [
         {
             "series_id": str(series_id),
             "on_hand": float(np.round(value * DEMO_STOCK_DAYS)),
             "on_order": 0.0,
-            "source": "demo-simulated",
+            "source": DEMO_SOURCE,
             "as_of_day": last_day,
             "note": note,
             "created_at": _now(),
         }
         for series_id, value in mean.items()
+        if pd.notna(value) and str(series_id) not in real
     ]
-    with transaction(factory) as session:
-        session.execute(insert(InventorySnapshot), rows)
+    if rows:
+        with transaction(factory) as session:
+            session.execute(insert(InventorySnapshot), rows)
     return len(rows)
 
 
@@ -467,6 +689,9 @@ WARNINGS = {
     "validated": (),
     "not_validated": ("uncertainty not validated for this segment and service level",),
     "not_checked": ("uncertainty not checked at this service level (outside the validated set)",),
+    "transferred": (
+        "uncertainty calibrated on the M5 benchmark sample, not validated on this dataset",
+    ),
 }
 
 
@@ -475,8 +700,14 @@ def run_recommendations(
     forecast_run_id: str,
     calibration_run_id: str,
     case_pack: int = 1,
+    min_observed_days: int = MIN_OBSERVED_DAYS,
 ) -> str:
-    """Compute order-up-to recommendations for every series and supported setting."""
+    """Compute order-up-to recommendations for every eligible series and supported setting.
+
+    Series with fewer than `min_observed_days` observed days after launch ("insufficient
+    observed history"), or without a stock position, get no recommendation and are listed in
+    the run's metrics instead.
+    """
     started = _now()
     clock = time.perf_counter()
     run_id = str(uuid.uuid4())
@@ -495,7 +726,15 @@ def run_recommendations(
         or calibration_run.kind != "calibration"
     ):
         raise ValueError("a succeeded calibration run is required")
-    config = {"review_days": REVIEW_DAYS, "case_pack": case_pack, "policy": "order-up-to"}
+    transferred = calibration_run.dataset_id != forecast_run.dataset_id
+    config = {
+        "review_days": REVIEW_DAYS,
+        "case_pack": case_pack,
+        "policy": "order-up-to",
+        "min_observed_days": min_observed_days,
+        "calibration_transferred": transferred,
+        "calibration_dataset": calibration_run.dataset_id,
+    }
 
     def failed(error: str) -> ModelRun:
         return ModelRun(
@@ -521,7 +760,7 @@ def run_recommendations(
                 session, calibration_run_id, forecast_run.model
             )
             fits = {
-                f.series_id: f.segment
+                f.series_id: f
                 for f in session.scalars(
                     select(SeriesFit).where(SeriesFit.model_run_id == forecast_run_id)
                 )
@@ -537,51 +776,61 @@ def run_recommendations(
             stock = repository.current_inventory(session, list(fits))
         if not entries:
             raise ValueError("the calibration run has no entries for the served model")
-        missing = sorted(set(fits) - set(stock))
-        if missing:
-            raise ValueError(f"{len(missing)} series have no stock position, e.g. {missing[0]}")
+        if not stock:
+            raise ValueError("no series has a stock position; import stock counts first")
         by_segment: dict[str, list[CalibrationEntry]] = {}
         for entry in entries:
             by_segment.setdefault(entry.segment, []).append(entry)
         rows = []
         status_counts: dict[str, int] = {}
-        for series_id, segment in fits.items():
-            usable = by_segment.get(segment) or by_segment.get("all", [])
+        insufficient: list[str] = []
+        no_stock: list[str] = []
+        for series_id, fit in fits.items():
+            observed = int(fit.params.get("observed_days_after_launch", min_observed_days))
+            if observed < min_observed_days:
+                insufficient.append(series_id)
+                continue
+            if series_id not in stock:
+                no_stock.append(series_id)
+                continue
+            usable = by_segment.get(fit.segment) or by_segment.get("all", [])
             path = paths.loc[series_id].to_numpy(dtype=np.float64)
             snap = stock[series_id]
             daily = float(path.mean())
             for entry in usable:
+                status = "transferred" if transferred else entry.status
                 rec = recommend(
                     series_id=series_id,
                     model=forecast_run.model,
-                    segment=segment,
+                    segment=fit.segment,
                     daily_forecast=path,
                     error_quantile=entry.error_quantile,
-                    validated=entry.status == "validated",
+                    validated=status == "validated",
                     on_hand=snap.on_hand,
                     on_order=snap.on_order,
                     lead_time=entry.lead_time_days,
                     review=entry.review_days,
-                    service_level=entry.service_level,
+                    service_level=entry.service_level_bp / 10_000,
                     case_pack=case_pack,
                 ).to_dict()
-                rec["warnings"] = list(WARNINGS[entry.status])
-                rec["calibration_status"] = entry.status
+                rec["warnings"] = list(WARNINGS[status])
+                rec["calibration_status"] = status
+                rec["calibration_status_on_benchmark"] = entry.status
                 rec["calibration_segment"] = entry.segment
                 rec["stock_source"] = snap.source
-                status_counts[entry.status] = status_counts.get(entry.status, 0) + 1
+                status_counts[status] = status_counts.get(status, 0) + 1
                 rows.append(
                     {
                         "model_run_id": run_id,
                         "series_id": series_id,
                         "lead_time_days": entry.lead_time_days,
-                        "service_level": entry.service_level,
+                        "service_level_bp": entry.service_level_bp,
                         "inventory_snapshot_id": snap.id,
                         "calibration_entry_id": entry.id,
                         "review_days": entry.review_days,
                         "case_pack": case_pack,
-                        "segment": segment,
-                        "calibration_status": entry.status,
+                        "segment": fit.segment,
+                        "calibration_status": status,
                         "expected_demand_lead_time": rec["expected_demand_lead_time"],
                         "expected_demand_protection_window": rec[
                             "expected_demand_protection_window"
@@ -599,6 +848,8 @@ def run_recommendations(
             "n_recommendations": len(rows),
             "n_series": len(fits),
             "status_counts": status_counts,
+            "insufficient_history": {"count": len(insufficient), "series": sorted(insufficient)},
+            "no_stock_position": {"count": len(no_stock), "series": sorted(no_stock)},
             "runtime_seconds": round(time.perf_counter() - clock, 2),
         }
         with transaction(factory) as session:
@@ -640,7 +891,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     everything.add_argument("--panel", type=Path, required=True)
     everything.add_argument("--calibration", type=Path, required=True)
     args = parser.parse_args(argv)
-    url = args.database_url or Settings().database_url
+    settings = Settings()
+    url = args.database_url or settings.database_url
     if url.startswith("sqlite:///"):
         Path(url.removeprefix("sqlite:///")).parent.mkdir(parents=True, exist_ok=True)
     upgrade(url)
@@ -672,7 +924,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     stocked = seed_demo_stock(factory, dataset)
     timings["demo_stock_seconds"] = time.perf_counter() - clock
     clock = time.perf_counter()
-    rec_run = run_recommendations(factory, forecast_run, calibration_run)
+    rec_run = run_recommendations(
+        factory, forecast_run, calibration_run, min_observed_days=settings.min_observed_days
+    )
     timings["recommendation_seconds"] = time.perf_counter() - clock
     print(
         json.dumps(

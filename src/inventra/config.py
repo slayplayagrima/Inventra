@@ -11,7 +11,7 @@ import re
 from pathlib import Path
 from typing import Self
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _STORE_PATTERN = re.compile(r"^(CA|TX|WI)_\d+$")
@@ -26,6 +26,14 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
     database_url: str = "sqlite:///data/inventra.db"
     artifacts_dir: Path = Path("artifacts")
+    api_key: SecretStr | None = None
+    cors_origins: list[str] = []
+    max_upload_mb: int = Field(default=50, ge=1)
+    max_import_rows: int = Field(default=1_000_000, ge=1)
+    max_panel_rows: int = Field(default=3_000_000, ge=1)
+    closure_day_allowance: int = Field(default=7, ge=0)
+    max_missing_share: float = Field(default=0.20, ge=0.0, le=1.0)
+    min_observed_days: int = Field(default=56, ge=1)
 
     @field_validator("log_level")
     @classmethod
