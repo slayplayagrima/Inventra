@@ -32,6 +32,8 @@ class DatasetOut(BaseModel):
     max_missing_share: float | None = None
     column_mapping: dict[str, Any] | None = None
     content_sha256: str | None = None
+    import_format: str | None = None
+    import_options: dict[str, Any] | None = None
 
 
 class DatasetDetail(DatasetOut):
@@ -69,6 +71,25 @@ class SalesImportOut(BaseModel):
     created: bool = Field(description="false when the same data and rules were imported before")
     n_series: int
     gap_report: dict[str, Any]
+
+
+class SalesPreviewOut(BaseModel):
+    """How the first rows of a sales file would be read. Nothing is saved."""
+
+    saved: bool = False
+    note: str
+    format: str
+    file: dict[str, Any] | None = None
+    header: list[str]
+    suggested_mapping: dict[str, str]
+    mapping_used: dict[str, str] | None = None
+    date_format_candidates: list[str] = Field(
+        description="supported date formats that read every sampled date"
+    )
+    sample: list[dict[str, Any]]
+    errors: list[dict[str, Any]]
+    day_assignment: dict[str, Any] | None = None
+    lines: dict[str, Any] | None = None
 
 
 class StockImportOut(BaseModel):

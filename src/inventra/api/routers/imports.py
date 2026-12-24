@@ -1,7 +1,7 @@
-"""Uploads: sales history, stock counts and calibration exports.
+"""Uploads: sales history (with a preview), stock counts and calibration exports.
 
-The request body size is capped by the app while it streams in (413 above the limit); row,
-panel and gap limits are checked by `services.ingest`.
+Sales and stock files may be CSV or .xlsx. The request body size is capped by the app while it
+streams in (413 above the limit); row, panel and gap limits are checked by `inventra.ingest`.
 """
 
 import json
@@ -12,18 +12,53 @@ from fastapi import APIRouter, File, Form, HTTPException, UploadFile, status
 from sqlalchemy import insert, select
 
 from inventra.api.deps import FactoryDep, SettingsDep
-from inventra.api.schemas import CalibrationImportOut, SalesImportOut, StockImportOut
+from inventra.api.schemas import (
+    CalibrationImportOut,
+    SalesImportOut,
+    SalesPreviewOut,
+    StockImportOut,
+)
 from inventra.db.models import Dataset, InventorySnapshot, ModelRun, Series
 from inventra.db.session import transaction
+from inventra.ingest import (
+    DateFormat,
+    ImportLimits,
+    ImportRejectedError,
+    SalesFormat,
+    import_sales,
+    import_stock,
+    preview_sales,
+)
 from inventra.services import batch
-from inventra.services.ingest import ImportLimits, ImportRejectedError, import_sales, import_stock
 
 router = APIRouter(prefix="/api/v1/imports", tags=["imports"])
 MAPPING_HELP = (
     'optional JSON object from canonical field to your column name, e.g. {"units": "qty"}; '
-    "sales fields: date, store_id, item_id, units, sell_price, dept_id, cat_id, state_id; "
+    "daily sales fields: date, store_id, item_id, units, sell_price, dept_id, cat_id, "
+    "state_id, unit, returns_units; bill-line fields: date or timestamp, store_id, item_id, "
+    "units, sell_price, dept_id, cat_id, state_id, unit, is_return, bill_id; "
     "stock fields: store_id, item_id, on_hand, on_order, as_of_day"
 )
+FormatForm = Annotated[
+    SalesFormat,
+    Form(description="daily: one row per store, item and date; lines: one row per bill line"),
+]
+SheetForm = Annotated[
+    str | None,
+    Form(max_length=100, description=".xlsx only: sheet name (default: the first sheet)"),
+]
+DateFormatForm = Annotated[
+    DateFormat | None,
+    Form(description="how dates are written; default YYYY-MM-DD (other formats are never guessed)"),
+]
+TimezoneForm = Annotated[
+    str | None,
+    Form(
+        max_length=64,
+        description="store timezone, e.g. Asia/Kolkata; required for timestamps without a UTC "
+        "offset",
+    ),
+]
 
 
 def _mapping(raw: str | None) -> dict[str, str] | None:
@@ -48,19 +83,30 @@ def _name(file: UploadFile) -> str:
 def import_sales_csv(
     factory: FactoryDep,
     settings: SettingsDep,
-    file: Annotated[UploadFile, File(description="CSV: one row per store, item and date")],
+    file: Annotated[UploadFile, File(description="CSV or .xlsx: daily rows or bill lines")],
     missing_day_policy: Annotated[
         Literal["zero", "missing"],
         Form(description="required: what an absent row inside an item's active range means"),
     ],
     column_mapping: Annotated[str | None, Form(description=MAPPING_HELP)] = None,
+    format: FormatForm = "daily",
+    sheet: SheetForm = None,
+    date_format: DateFormatForm = None,
+    timezone: TimezoneForm = None,
 ) -> SalesImportOut:
-    """Import daily sales as a new, content-addressed dataset (idempotent)."""
+    """Import sales as a new, content-addressed dataset (idempotent).
+
+    Demand is gross units sold; returns are stored separately and never subtracted.
+    """
     result = import_sales(
         file.file.read(),
         missing_day_policy=missing_day_policy,
         column_mapping=_mapping(column_mapping),
         limits=ImportLimits.from_settings(settings),
+        format=format,
+        sheet=sheet,
+        date_format=date_format,
+        timezone=timezone,
     )
     with factory() as session:
         created = session.get(Dataset, result.dataset_id) is None
@@ -80,11 +126,35 @@ def import_sales_csv(
     )
 
 
+@router.post("/sales/preview")
+def preview_sales_file(
+    file: Annotated[UploadFile, File(description="CSV or .xlsx: daily rows or bill lines")],
+    column_mapping: Annotated[str | None, Form(description=MAPPING_HELP)] = None,
+    format: FormatForm = "daily",
+    sheet: SheetForm = None,
+    date_format: DateFormatForm = None,
+    timezone: TimezoneForm = None,
+) -> SalesPreviewOut:
+    """Show how the first rows would be read, with a suggested column mapping. Saves nothing."""
+    return SalesPreviewOut(
+        **preview_sales(
+            file.file.read(),
+            format=format,
+            sheet=sheet,
+            date_format=date_format,
+            timezone=timezone,
+            column_mapping=_mapping(column_mapping),
+        )
+    )
+
+
 @router.post("/stock", status_code=status.HTTP_201_CREATED)
 def import_stock_csv(
     factory: FactoryDep,
     settings: SettingsDep,
-    file: Annotated[UploadFile, File(description="CSV: store_id, item_id, on_hand[, on_order]")],
+    file: Annotated[
+        UploadFile, File(description="CSV or .xlsx: store_id, item_id, on_hand[, on_order]")
+    ],
     dataset_id: Annotated[str, Form(max_length=64)],
     as_of_day: Annotated[
         date | None, Form(description="defaults to the dataset's last day")
