@@ -12,12 +12,16 @@ The extract keeps every bill line of six products from the sheet "Year 2010-2011
   import needs a store;
 - `InvoiceDate` is written as `YYYY-MM-DD HH:MM:SS` (the workbook stores Excel date cells).
 
+It also writes `items.csv`: each of the six products once, with its `StockCode` and
+`Description` as they appear in those lines (each product has a single description there).
+
 Usage:
     uv run python scripts/make_retail_fixture.py data/raw/online_retail_ii/online_retail_II.xlsx
-    uv run python scripts/make_retail_fixture.py WORKBOOK --check   # compare with the fixture
+    uv run python scripts/make_retail_fixture.py WORKBOOK --check   # compare with the fixtures
 """
 
 import argparse
+import io
 import sys
 from pathlib import Path
 
@@ -31,6 +35,7 @@ STOCK_CODES = ("20725", "21212", "22386", "22993", "82482", "72760B")
 STORE_ID = "UK_ONLINE"
 COLUMNS = ("Invoice", "StockCode", "Description", "Quantity", "InvoiceDate", "Price", "Country")
 FIXTURE = Path(__file__).resolve().parents[1] / "tests/fixtures/online_retail_ii/lines.csv"
+ITEMS = FIXTURE.with_name("items.csv")
 
 
 def extract(workbook: Path) -> bytes:
@@ -48,20 +53,36 @@ def extract(workbook: Path) -> bytes:
     return rows.to_csv(index=False, lineterminator="\n").encode()
 
 
+def items(lines: bytes) -> bytes:
+    """The items file: one row per product of the extract, in StockCode order."""
+    frame = pd.read_csv(io.BytesIO(lines), dtype=str, keep_default_na=False)
+    names = frame.groupby("StockCode")["Description"].unique()
+    several = names[names.map(len) > 1]
+    if not several.empty:
+        raise SystemExit(f"products with more than one description: {list(several.index)}")
+    out = pd.DataFrame({"StockCode": names.index, "Description": names.map(lambda v: v[0])})
+    return out.to_csv(index=False, lineterminator="\n").encode()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("workbook", type=Path)
     parser.add_argument("--check", action="store_true", help="compare instead of writing")
     args = parser.parse_args(argv)
     built = extract(args.workbook)
-    lines = built.count(b"\n") - 1
+    outputs = {FIXTURE: built, ITEMS: items(built)}
     if args.check:
-        same = FIXTURE.read_bytes() == built
-        print(f"{'identical' if same else 'DIFFERENT'}: {lines} lines from {args.workbook.name}")
-        return 0 if same else 1
+        ok = True
+        for path, data in outputs.items():
+            same = path.exists() and path.read_bytes() == data
+            ok &= same
+            rows = data.count(b"\n") - 1
+            print(f"{'identical' if same else 'DIFFERENT'}: {path.name}, {rows} rows")
+        return 0 if ok else 1
     FIXTURE.parent.mkdir(parents=True, exist_ok=True)
-    FIXTURE.write_bytes(built)
-    print(f"wrote {lines} lines ({len(built):,} bytes) to {FIXTURE}")
+    for path, data in outputs.items():
+        path.write_bytes(data)
+        print(f"wrote {data.count(b'\n') - 1} rows ({len(data):,} bytes) to {path}")
     return 0
 
 
