@@ -69,6 +69,8 @@ def start_forecast_job(
                 calibration_run_id=body.calibration_run_id,
                 case_pack=body.case_pack,
                 seed_demo_stock=body.seed_demo_stock,
+                planner=body.planner,
+                service_level=body.service_level,
                 min_observed_days=settings.min_observed_days,
             )
         )

@@ -264,7 +264,13 @@ class InventorySnapshot(Base):
 
 
 class Recommendation(Base):
-    """A batch-computed order recommendation with its full breakdown."""
+    """A batch-computed order recommendation with its full breakdown.
+
+    The grid planner stores one line per supported (lead time, service level) and the stock
+    snapshot it used. The supply planner stores one line per series at the job's service level,
+    with the supplier's lead time and terms, and the stock count or snapshot and the open-orders
+    snapshot it used (one of `inventory_snapshot_id` and `stock_count_id` is set).
+    """
 
     __tablename__ = "recommendations"
 
@@ -272,7 +278,9 @@ class Recommendation(Base):
     series_id: Mapped[str] = mapped_column(ForeignKey("series.id"), primary_key=True)
     lead_time_days: Mapped[int] = mapped_column(Integer, primary_key=True)
     service_level_bp: Mapped[int] = mapped_column(Integer, primary_key=True)
-    inventory_snapshot_id: Mapped[int] = mapped_column(ForeignKey("inventory_snapshots.id"))
+    inventory_snapshot_id: Mapped[int | None] = mapped_column(
+        ForeignKey("inventory_snapshots.id"), nullable=True
+    )
     calibration_entry_id: Mapped[int] = mapped_column(ForeignKey("calibration_entries.id"))
     review_days: Mapped[int] = mapped_column(Integer)
     case_pack: Mapped[int] = mapped_column(Integer)
@@ -287,6 +295,18 @@ class Recommendation(Base):
     order_quantity: Mapped[float] = mapped_column(Float)
     days_of_cover: Mapped[float | None] = mapped_column(Float, nullable=True)
     breakdown: Mapped[dict[str, Any]] = mapped_column(JSON)
+    # supply planner only (NULL for grid-planner lines)
+    planner: Mapped[str] = mapped_column(String(10), server_default="grid")
+    supplier_id: Mapped[str | None] = mapped_column(
+        ForeignKey("suppliers.supplier_id"), nullable=True
+    )
+    moq: Mapped[float | None] = mapped_column(Float, nullable=True)
+    unit_cost: Mapped[float | None] = mapped_column(Float, nullable=True)
+    order_value: Mapped[float | None] = mapped_column(Float, nullable=True)
+    stock_count_id: Mapped[int | None] = mapped_column(ForeignKey("stock_counts.id"), nullable=True)
+    open_orders_import_id: Mapped[str | None] = mapped_column(
+        ForeignKey("catalog_imports.id"), nullable=True
+    )
 
 
 ITEM_STATUSES = ("active", "discontinued")

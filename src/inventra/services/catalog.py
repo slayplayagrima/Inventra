@@ -407,3 +407,76 @@ def list_imports(session: Session, *, limit: int) -> list[CatalogImport]:
             select(CatalogImport).order_by(CatalogImport.created_at.desc()).limit(limit)
         ).all()
     )
+
+
+# --- planning inputs (read by the supply planner) ------------------------------------------
+
+
+def supply_terms(session: Session) -> dict[str, list[dict[str, Any]]]:
+    """Every item's supply terms joined with its supplier's defaults, preferred first."""
+    out: dict[str, list[dict[str, Any]]] = {}
+    rows = session.execute(
+        select(ItemSupplier, Supplier)
+        .join(Supplier, Supplier.supplier_id == ItemSupplier.supplier_id)
+        .order_by(ItemSupplier.item_id, ItemSupplier.preferred.desc(), ItemSupplier.supplier_id)
+    )
+    for term, supplier in rows:
+        out.setdefault(term.item_id, []).append(
+            {
+                "supplier_id": supplier.supplier_id,
+                "supplier_sku": term.supplier_sku,
+                "pack_size": term.pack_size,
+                "moq": term.moq,
+                "unit_cost": term.unit_cost,
+                "lead_time_days": (
+                    term.lead_time_days
+                    if term.lead_time_days is not None
+                    else supplier.default_lead_time_days
+                ),
+                "lead_time_source": "item" if term.lead_time_days is not None else "supplier",
+                "order_weekdays": supplier.order_weekdays,
+                "preferred": term.preferred,
+                "currency": supplier.currency,
+                "min_order_value": supplier.min_order_value,
+            }
+        )
+    return out
+
+
+def suppliers_by_id(session: Session) -> dict[str, dict[str, Any]]:
+    """Each supplier's name, currency and minimum order value."""
+    return {
+        s.supplier_id: {
+            "name": s.name,
+            "currency": s.currency,
+            "min_order_value": s.min_order_value,
+        }
+        for s in session.scalars(select(Supplier))
+    }
+
+
+def latest_counts(session: Session) -> dict[tuple[str, str], StockCount]:
+    """The current count per (store, item): the latest `counted_on`, then the later upload."""
+    best: dict[tuple[str, str], StockCount] = {}
+    for count in session.scalars(select(StockCount).order_by(StockCount.id)):
+        key = (count.store_id, count.item_id)
+        current = best.get(key)
+        if current is None or count.counted_on >= current.counted_on:
+            best[key] = count
+    return best
+
+
+def outstanding_orders(
+    session: Session,
+) -> tuple[str | None, date | None, dict[tuple[str, str], float]]:
+    """The current open-orders snapshot: (import id, as-of day, outstanding per store x item)."""
+    snapshot = _latest_snapshot(session)
+    if snapshot is None:
+        return None, None, {}
+    outstanding: dict[tuple[str, str], float] = {}
+    as_of: date | None = None
+    for line in session.scalars(select(OpenOrderLine).where(OpenOrderLine.import_id == snapshot)):
+        key = (line.store_id, line.item_id)
+        outstanding[key] = outstanding.get(key, 0.0) + line.qty_ordered - line.qty_received
+        as_of = line.as_of_day
+    return snapshot, as_of, outstanding

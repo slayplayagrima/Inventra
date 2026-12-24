@@ -1,7 +1,7 @@
 """Response and request models. All timestamps are returned as timezone-aware UTC."""
 
 from datetime import UTC, date, datetime
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
@@ -127,10 +127,23 @@ class ForecastJobIn(BaseModel):
     calibration_run_id: str | None = Field(
         default=None, description="defaults to the newest calibration run"
     )
-    case_pack: int = Field(default=1, ge=1, le=10_000)
+    case_pack: int = Field(
+        default=1, ge=1, le=10_000, description="grid planner only; the supply planner uses packs"
+    )
     seed_demo_stock: bool = Field(
         default=False,
         description="write labelled demo stock (not a real count) for series without a count",
+    )
+    planner: Literal["grid", "supply"] = Field(
+        default="grid",
+        description="grid: every calibrated lead time and service level with case_pack; supply: "
+        "each item's supplier terms, stock counts and open orders at service_level",
+    )
+    service_level: float = Field(
+        default=0.95,
+        gt=0.0,
+        lt=1.0,
+        description="supply planner only; must be a service level of the calibration run",
     )
 
 
