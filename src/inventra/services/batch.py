@@ -149,6 +149,13 @@ def _run_guard(
 # --- reference data ------------------------------------------------------------------------
 
 
+def _stored_units(value: float) -> int | float | None:
+    """NaN as NULL; whole numbers as Python ints, fractional ones as floats."""
+    if np.isnan(value):
+        return None
+    return int(value) if float(value).is_integer() else float(value)
+
+
 def load_dataset(
     factory: sessionmaker[Session],
     panel: pd.DataFrame,
@@ -161,7 +168,8 @@ def load_dataset(
     """Load stores, products, series and daily sales for a validated panel (idempotent).
 
     `panel` needs id, item_id, dept_id, cat_id, store_id, state_id, d_num, date and sales;
-    optional sell_price, snap, event_name_1 and day_status. Missing days have NaN sales.
+    optional sell_price, snap, event_name_1, day_status, unit (per series; default "piece") and
+    returns_units. Missing days have NaN sales.
     Stores and products are shared across datasets (inserted only if new); series ids must be
     unique to the dataset.
     """
@@ -186,6 +194,8 @@ def load_dataset(
                 column_mapping=meta.get("column_mapping"),
                 gap_report=meta.get("gap_report"),
                 content_sha256=meta.get("content_sha256"),
+                import_format=meta.get("import_format"),
+                import_options=meta.get("import_options"),
             )
         )
         stores = ids[["store_id", "state_id"]].astype(str).drop_duplicates("store_id")
@@ -218,11 +228,17 @@ def load_dataset(
                     "product_id": str(r.item_id),
                     "store_id": str(r.store_id),
                     "dataset_id": dataset_hash,
+                    "unit": str(r.unit) if "unit" in ids else "piece",
                 }
                 for sid, r in ids.iterrows()
             ],
         )
         sales = pd.to_numeric(panel["sales"], errors="coerce").to_numpy(dtype=np.float64)
+        returns = (
+            pd.to_numeric(panel["returns_units"], errors="coerce").to_numpy(dtype=np.float64)
+            if "returns_units" in panel
+            else np.full(len(panel), np.nan)
+        )
         price = (
             pd.to_numeric(panel["sell_price"], errors="coerce").to_numpy(dtype=np.float64)
             if "sell_price" in panel
@@ -247,7 +263,8 @@ def load_dataset(
                 "series_id": series_ids[i],
                 "day": days[i],
                 "d_num": int(d_nums[i]),
-                "units": None if np.isnan(sales[i]) else int(sales[i]),
+                "units": _stored_units(sales[i]),
+                "returns_units": _stored_units(returns[i]),
                 "sell_price": None if np.isnan(price[i]) else float(price[i]),
                 "snap": int(snap[i]),
                 "event_name": None if pd.isna(events[i]) else str(events[i]),
@@ -705,8 +722,9 @@ def run_recommendations(
     """Compute order-up-to recommendations for every eligible series and supported setting.
 
     Series with fewer than `min_observed_days` observed days after launch ("insufficient
-    observed history"), or without a stock position, get no recommendation and are listed in
-    the run's metrics instead.
+    observed history"), without a stock position, or sold by weight or volume (kg, l: the
+    lead-time uncertainty is calibrated on unit counts only) get no recommendation and are
+    listed in the run's metrics instead.
     """
     started = _now()
     clock = time.perf_counter()
@@ -774,6 +792,13 @@ def run_recommendations(
                 columns=["series_id", "h", "mean"],
             ).pivot(index="series_id", columns="h", values="mean")
             stock = repository.current_inventory(session, list(fits))
+            units = dict(
+                session.execute(
+                    select(Series.id, Series.unit).where(
+                        Series.dataset_id == forecast_run.dataset_id
+                    )
+                ).all()
+            )
         if not entries:
             raise ValueError("the calibration run has no entries for the served model")
         if not stock:
@@ -785,7 +810,11 @@ def run_recommendations(
         status_counts: dict[str, int] = {}
         insufficient: list[str] = []
         no_stock: list[str] = []
+        not_calibrated: list[str] = []
         for series_id, fit in fits.items():
+            if units.get(series_id, "piece") != "piece":
+                not_calibrated.append(series_id)
+                continue
             observed = int(fit.params.get("observed_days_after_launch", min_observed_days))
             if observed < min_observed_days:
                 insufficient.append(series_id)
@@ -850,6 +879,12 @@ def run_recommendations(
             "status_counts": status_counts,
             "insufficient_history": {"count": len(insufficient), "series": sorted(insufficient)},
             "no_stock_position": {"count": len(no_stock), "series": sorted(no_stock)},
+            "unit_not_calibrated": {
+                "count": len(not_calibrated),
+                "series": sorted(not_calibrated),
+                "note": "uncertainty is calibrated for unit counts only; items sold by weight "
+                "or volume get forecasts but no recommendation",
+            },
             "runtime_seconds": round(time.perf_counter() - clock, 2),
         }
         with transaction(factory) as session:
