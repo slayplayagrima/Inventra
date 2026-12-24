@@ -180,8 +180,8 @@ What "no row" means depends on the format:
   the store did sell is an ordinary day. Closing days are never guessed: the preview suggests
   (`suggested_closed_weekdays`) weekdays without rows in at least 90% of their weeks in every
   store, and they apply only when you send them back.
-- **Known limit (closing days):** forecasts still predict sales on closed weekdays; the planner
-  will stop ordering for them in a later step (R1b).
+- **Closing days in forecasts:** forecast runs predict 0 on the declared closing weekdays, so
+  the planners order nothing for them.
 - **Known limit (censoring):** a stockout day also has no lines, so it looks exactly like a
   zero-sales day. Recorded sales are censored demand.
 
@@ -219,8 +219,8 @@ Every pair must be a series of the dataset. See [api.md](api.md#stock-import).
 Six kinds of file describe what the shop sells and buys. They are read like sales files (CSV or
 `.xlsx`, `column_mapping`, `sheet`, `date_format`), are not tied to a sales dataset, and are
 sent to `POST /api/v1/catalog/{kind}`. Each file is all or nothing: one bad row refuses it,
-with the row numbers. Order quantities do not use these files yet (that is the planner step,
-R1b).
+with the row numbers. Recommendation runs with the supply planner use them (see
+[inventory.md](inventory.md#supply-planner)); the default grid planner does not.
 
 | Kind | Required | Optional |
 | --- | --- | --- |

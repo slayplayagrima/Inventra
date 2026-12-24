@@ -78,10 +78,43 @@ uv run python -m inventra.inventory.study \
   --panel data/processed/m5_panel_<hash12>.parquet --report docs/results/inventory.md
 ```
 
+## Supply planner
+
+`src/inventra/inventory/planner.py` is used by recommendation runs with `planner="supply"`.
+
+- **Lead time and review period:** the item's lead time for its supplier, else the supplier's
+  default. R is the longest gap between the supplier's order weekdays (MON,THU gives 4; one day
+  or none gives 7). W = L + R.
+- **Expected demand:** the daily forecast summed over W days, with the shop's closing weekdays
+  at 0. Past the 28-day forecast, the last forecast week repeats. That is exact for the served
+  Kalman LL+S7 model, which has no trend and a 7-day season.
+- **Safety stock:** from the calibration entries of the line's segment (else "all") at the job's
+  service level:
+  - W calibrated: SS = q_W x sqrt(F_W + 1), as in the grid planner.
+  - W not calibrated: the error of the smallest calibrated W' > W is borrowed **in units**, so
+    SS = q_W' x sqrt(F_W' + 1), the safety stock of the longer window. It is not scaled down
+    to W, because that scaling was never measured. The line says "uncertainty borrowed from
+    W=W', not validated", and `uncertainty_validated` is false.
+  - W longer than every calibrated window: no quantity ("lead time beyond calibration").
+- **Validation status:** each line keeps `calibration_status` (`transferred` for imported data)
+  and `calibration_status_on_benchmark`, the status of the entry it used for that segment and
+  service level. For example, a smooth series at 0.90 stays `not_validated` if that cell was not
+  validated.
+- **Position:** IP = on hand + on order. See [serving.md](serving.md#stock) for where each
+  comes from and how a stale count is rolled forward.
+- **Quantity:** raw = max(0, S - IP). A positive raw quantity is lifted to at least the MOQ,
+  then rounded up to whole packs. The steps are kept in the line's breakdown and in the order
+  list's `quantity_steps`.
+- **Minimum order value:** per supplier and store, the total value is compared with the
+  supplier's minimum. A shortfall is reported, and quantities are not topped up.
+
 ## Assumptions and limits
 
 - **Policy assumptions:** lost sales; fixed, known L; R = 7; unlimited capacity; case pack 1;
-  no costs (trade-offs only).
+  no costs (trade-offs only). The supply planner takes L, R, pack sizes and MOQs from the
+  catalog, and still assumes the recorded lead times are right and fixed.
+- **Borrowed uncertainty:** a borrowed safety stock is the longer window's own. How it compares
+  with a safety stock calibrated for the shorter window has not been measured.
 - **Censored demand:** recorded sales stand in for demand, and true demand on stockout days is
   unknown.
 - **Pooled calibration:** errors are pooled per segment, and the sqrt(F + 1) scaling is an

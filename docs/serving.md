@@ -74,6 +74,12 @@ forecast run + calibration run + current stock ──order-up-to policy──►
 - **Missing stock:** series without a stock position, or with fewer than `min_observed_days`
   (56) observed days after launch, get no recommendation. They are listed in the run's metrics,
   and in the order-list export with a reason.
+- **Supply planner:** a job with `planner: "supply"` uses the newest real stock count, from a
+  catalog stock count or a stock import, whichever is dated later. Demo stock is used only when
+  nothing real exists. A count older than the dataset's last sales day is rolled forward by the
+  recorded sales after the count day (floored at 0), and the line says so. On order comes from
+  the current open-orders snapshot; without any snapshot, from the stock import's `on_order`.
+  Each line stores the stock count or snapshot and the open-orders import it used.
 - **Weighed items:** series whose unit is kg or l (`series.unit`) get forecasts but no
   recommendation, because the lead-time calibration is for unit counts. They are listed in the
   run's metrics under `unit_not_calibrated`, and in the order-list export with `status` "unit not
@@ -100,6 +106,24 @@ Imported datasets can have missing days:
   every day), and the forecast run records that.
 
 See [api.md](api.md#missing-days-the-policy-is-explicit).
+
+## Closing weekdays in forecasts
+
+Forecast runs now write 0 for days that fall on the dataset's declared closing
+weekdays (`closed_weekdays` at import). The run's `config.closed_weekdays` names them, and
+`metrics.closed_forecast_days` counts the zeroed days. Datasets without closing weekdays get
+exactly the same forecasts as before. Stored runs are not rewritten.
+
+## Supply-planner lines (migration 0006)
+
+Migration 0006 adds nullable columns to `recommendations`:
+
+- `supplier_id`, `moq`, `unit_cost` and `order_value`;
+- `stock_count_id` and `open_orders_import_id`;
+- `planner` (`grid` for every existing line).
+
+It also lets `inventory_snapshot_id` be empty, since a supply line may use a stock count instead.
+Existing lines keep every value. Downgrading is refused while any supply-planner line exists.
 
 ## Compact sales storage (migration 0004)
 
