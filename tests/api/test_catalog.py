@@ -1,10 +1,12 @@
 """Catalog and supply endpoints, on the real Online Retail II store and items."""
 
+import csv
+import io
 import json
 from pathlib import Path
 from typing import Any
 
-from api_support import HEADERS, RETAIL, Api, api, import_retail, retail_bytes
+from api_support import HEADERS, RETAIL, Api, api, import_calibration, import_retail, retail_bytes
 
 __all__ = ["api"]
 
@@ -93,3 +95,65 @@ def test_sales_import_can_apply_the_stored_aliases(api: Api) -> None:
     original = import_retail(api).json()
     assert merged.json()["dataset_id"] != original["dataset_id"]
     assert merged.json()["n_series"] == original["n_series"]
+
+
+def test_a_supply_job_orders_by_supplier_terms_and_exports_purchase_orders(api: Api) -> None:
+    _load(api)
+    dataset = api.client.get("/api/v1/datasets", headers=HEADERS).json()[0]["id"]
+    assert import_calibration(api).status_code == 201
+    started = api.client.post(
+        "/api/v1/jobs/forecast",
+        headers=HEADERS,
+        json={"dataset_id": dataset, "planner": "supply", "service_level": 0.95},
+    )
+    assert started.status_code == 202, started.text
+    api.runner.wait(started.json()["id"], timeout=120)
+    job = api.client.get(f"/api/v1/jobs/{started.json()['id']}", headers=HEADERS).json()
+    assert job["status"] == "succeeded", job
+    run = job["result"]["recommendation_run_id"]
+    orders = api.client.get(f"/api/v1/exports/{run}/orders.csv", headers=HEADERS)
+    assert orders.status_code == 200, orders.text
+    rows = {r["item_id"]: r for r in csv.DictReader(io.StringIO(orders.text))}
+    ok = {item for item, r in rows.items() if r["status"] == "ok"}
+    assert ok == {"20725", "21212", "22386", "72760B"}  # the SUP_A items
+    first = rows["20725"]
+    assert (first["supplier_id"], first["pack_size"], first["moq"]) == ("SUP_A", "10.0", "20.0")
+    assert first["lead_time_days"] == "5" and first["review_days"] == "4"
+    assert first["on_order_source"] == "open orders as of 2011-08-30"
+    assert first["stock_counted_on"] == "2011-08-30"
+    assert float(first["order_quantity"]) % 10 == 0
+    assert first["calibration_status"] == "transferred"
+    assert first["calibration_status_on_benchmark"] == "not_validated"  # 0.95 in the test export
+    # 22993 and 82482 are SUP_B (lead 10 days, review 7: W = 17, beyond W = 14)
+    assert rows["22993"]["status"] == rows["82482"]["status"] == "lead time beyond calibration"
+    assert set(rows) == {"20725", "21212", "22386", "22993", "72760B", "82482"}
+    with_lead = api.client.get(
+        f"/api/v1/exports/{run}/orders.csv",
+        headers=HEADERS,
+        params={"service_level": 0.9},
+    )
+    assert with_lead.status_code == 404 and "0.95" in with_lead.json()["detail"]
+    purchase = api.client.get(f"/api/v1/exports/{run}/purchase-orders.csv", headers=HEADERS)
+    assert purchase.status_code == 200, purchase.text
+    blocks = list(csv.DictReader(io.StringIO(purchase.text)))
+    totals = [r for r in blocks if r["row_type"] == "total"]
+    assert totals and all(r["store_id"] == "UK_ONLINE" for r in totals)
+    for total in totals:
+        lines = [
+            r
+            for r in blocks
+            if r["row_type"] == "line" and r["supplier_id"] == total["supplier_id"]
+        ]
+        assert lines and all(float(r["order_quantity"]) > 0 for r in lines)
+        value = sum(float(r["order_value"]) for r in lines if r["order_value"])
+        assert float(total["order_value"]) == round(value, 2)
+        if total["min_order_value"]:
+            shortfall = max(float(total["min_order_value"]) - value, 0.0)
+            assert float(total["shortfall"]) == round(shortfall, 2)
+
+
+def test_purchase_orders_need_a_supply_run(api: Api) -> None:
+    assert (
+        api.client.get("/api/v1/exports/nope/purchase-orders.csv", headers=HEADERS).status_code
+        == 404
+    )
