@@ -45,6 +45,7 @@ from inventra.db import repository
 from inventra.db.migrate import upgrade
 from inventra.db.models import (
     CALIBRATION_STATUSES,
+    CalendarDay,
     CalibrationEntry,
     DailySales,
     Dataset,
@@ -55,9 +56,11 @@ from inventra.db.models import (
     Recommendation,
     Series,
     SeriesFit,
+    SeriesPrice,
     Store,
 )
 from inventra.db.session import make_engine, session_factory, transaction
+from inventra.db.sparse import decode, encode
 from inventra.evaluation.masks import FoldMasks, history_frame, training_flags
 from inventra.evaluation.segments import segments_at_cutoff
 from inventra.evaluation.splits import Fold
@@ -156,6 +159,71 @@ def _stored_units(value: float) -> int | float | None:
     return int(value) if float(value).is_integer() else float(value)
 
 
+def _dense_frame(panel: pd.DataFrame) -> pd.DataFrame:
+    """A panel in the column layout of `inventra.db.sparse.encode`."""
+    n = len(panel)
+
+    def column(name: str, default: Any) -> Any:
+        return panel[name] if name in panel else np.full(n, default, dtype=object)
+
+    def numbers(values: Any) -> np.ndarray:
+        return np.asarray(pd.to_numeric(values, errors="coerce"), dtype=np.float64)
+
+    return pd.DataFrame(
+        {
+            "series_id": panel["id"].astype(str).to_numpy(),
+            "store_id": panel["store_id"].astype(str).to_numpy(),
+            "day": pd.to_datetime(panel["date"]).to_numpy(),
+            "d_num": panel["d_num"].astype(int).to_numpy(),
+            "units": numbers(panel["sales"]),
+            "returns_units": numbers(column("returns_units", np.nan)),
+            "day_status": np.asarray(column("day_status", "observed")).astype(str),
+            "sell_price": numbers(column("sell_price", np.nan)),
+            "snap": panel["snap"].astype(int).to_numpy() if "snap" in panel else np.zeros(n),
+            "event_name": [None if pd.isna(e) else str(e) for e in column("event_name_1", None)],
+        }
+    )
+
+
+def _sales_records(sales: pd.DataFrame) -> list[dict[str, Any]]:
+    return [
+        {
+            "series_id": sid,
+            "day": day,
+            "d_num": int(d_num),
+            "units": _stored_units(units),
+            "returns_units": _stored_units(returns),
+            "day_status": str(status),
+        }
+        for sid, day, d_num, units, returns, status in sales.itertuples(index=False, name=None)
+    ]
+
+
+def _price_records(prices: pd.DataFrame) -> list[dict[str, Any]]:
+    return [
+        {"series_id": sid, "from_day": day, "price": None if np.isnan(p) else float(p)}
+        for sid, day, p in prices.itertuples(index=False, name=None)
+    ]
+
+
+def _calendar_records(calendar: pd.DataFrame, dataset_id: str) -> list[dict[str, Any]]:
+    return [
+        {
+            "dataset_id": dataset_id,
+            "store_id": store,
+            "day": day,
+            "snap": int(snap),
+            "event_name": None if pd.isna(event) else str(event),
+        }
+        for store, day, snap, event in calendar.itertuples(index=False, name=None)
+    ]
+
+
+def _insert_chunks(session: Session, table: Any, records: list[dict[str, Any]]) -> None:
+    for start in range(0, len(records), INSERT_CHUNK):
+        session.execute(insert(table), records[start : start + INSERT_CHUNK])
+
+
 def load_dataset(
     factory: sessionmaker[Session],
     panel: pd.DataFrame,
@@ -171,13 +239,15 @@ def load_dataset(
     optional sell_price, snap, event_name_1, day_status, unit (per series; default "piece") and
     returns_units. Missing days have NaN sales.
     Stores and products are shared across datasets (inserted only if new); series ids must be
-    unique to the dataset.
+    unique to the dataset. Sales are stored compactly (`inventra.db.sparse`); `panel_from_db`
+    returns them densified again.
     """
     meta = metadata or {}
     with transaction(factory) as session:
         if session.get(Dataset, dataset_hash) is not None:
             return dataset_hash
         ids = panel.groupby("id", observed=True).first()
+        compact = encode(_dense_frame(panel))
         session.add(
             Dataset(
                 id=dataset_hash,
@@ -196,6 +266,8 @@ def load_dataset(
                 content_sha256=meta.get("content_sha256"),
                 import_format=meta.get("import_format"),
                 import_options=meta.get("import_options"),
+                implicit_zero_status=compact.implicit_zero_status,
+                first_d_num=compact.first_d_num,
             )
         )
         stores = ids[["store_id", "state_id"]].astype(str).drop_duplicates("store_id")
@@ -229,96 +301,98 @@ def load_dataset(
                     "store_id": str(r.store_id),
                     "dataset_id": dataset_hash,
                     "unit": str(r.unit) if "unit" in ids else "piece",
+                    "first_day": compact.first_days[str(sid)],
                 }
                 for sid, r in ids.iterrows()
             ],
         )
-        sales = pd.to_numeric(panel["sales"], errors="coerce").to_numpy(dtype=np.float64)
-        returns = (
-            pd.to_numeric(panel["returns_units"], errors="coerce").to_numpy(dtype=np.float64)
-            if "returns_units" in panel
-            else np.full(len(panel), np.nan)
-        )
-        price = (
-            pd.to_numeric(panel["sell_price"], errors="coerce").to_numpy(dtype=np.float64)
-            if "sell_price" in panel
-            else np.full(len(panel), np.nan)
-        )
-        events = (
-            panel["event_name_1"].astype(object).to_numpy()
-            if "event_name_1" in panel
-            else np.full(len(panel), None, dtype=object)
-        )
-        status = (
-            panel["day_status"].astype(str).to_numpy()
-            if "day_status" in panel
-            else np.full(len(panel), "observed", dtype=object)
-        )
-        snap = panel["snap"].astype(int).to_numpy() if "snap" in panel else np.zeros(len(panel))
-        series_ids = panel["id"].astype(str).to_numpy()
-        days = pd.to_datetime(panel["date"]).dt.date.to_numpy()
-        d_nums = panel["d_num"].astype(int).to_numpy()
-        records = [
-            {
-                "series_id": series_ids[i],
-                "day": days[i],
-                "d_num": int(d_nums[i]),
-                "units": _stored_units(sales[i]),
-                "returns_units": _stored_units(returns[i]),
-                "sell_price": None if np.isnan(price[i]) else float(price[i]),
-                "snap": int(snap[i]),
-                "event_name": None if pd.isna(events[i]) else str(events[i]),
-                "day_status": str(status[i]),
-            }
-            for i in range(len(panel))
-        ]
-        for start in range(0, len(records), INSERT_CHUNK):
-            session.execute(insert(DailySales), records[start : start + INSERT_CHUNK])
+        _insert_chunks(session, DailySales, _sales_records(compact.sales))
+        _insert_chunks(session, SeriesPrice, _price_records(compact.prices))
+        _insert_chunks(session, CalendarDay, _calendar_records(compact.calendar, dataset_hash))
     return dataset_hash
 
 
 def panel_from_db(session: Session, dataset_id: str, cutoff: date | None = None) -> pd.DataFrame:
-    """Rebuild a panel-shaped frame (days up to `cutoff`); missing days have NaN sales."""
-    query = (
+    """Rebuild the dense panel (days up to `cutoff`); missing days have NaN sales."""
+    columns = [
+        "id",
+        "date",
+        "d_num",
+        "sales",
+        "sell_price",
+        "snap",
+        "day_status",
+        "store_id",
+        "state_id",
+        "dept_id",
+        "cat_id",
+        "item_id",
+    ]
+    dataset = session.get(Dataset, dataset_id)
+    series = session.execute(
         select(
-            DailySales.series_id,
-            DailySales.day,
-            DailySales.d_num,
-            DailySales.units,
-            DailySales.sell_price,
-            DailySales.snap,
-            DailySales.day_status,
+            Series.id,
             Series.store_id,
+            Series.first_day,
             Store.state,
             Product.dept_id,
             Product.cat_id,
             Product.id,
         )
-        .join(Series, Series.id == DailySales.series_id)
         .join(Store, Store.id == Series.store_id)
         .join(Product, Product.id == Series.product_id)
         .where(Series.dataset_id == dataset_id)
+    ).all()
+    if dataset is None or dataset.first_day is None or dataset.last_day is None or not series:
+        return pd.DataFrame({c: pd.Series(dtype=object) for c in columns})
+    in_dataset = select(Series.id).where(Series.dataset_id == dataset_id)
+    sales_query = select(
+        DailySales.series_id,
+        DailySales.day,
+        DailySales.d_num,
+        DailySales.units,
+        DailySales.returns_units,
+        DailySales.day_status,
+    ).where(DailySales.series_id.in_(in_dataset))
+    price_query = select(SeriesPrice.series_id, SeriesPrice.from_day, SeriesPrice.price).where(
+        SeriesPrice.series_id.in_(in_dataset)
     )
+    calendar_query = select(
+        CalendarDay.store_id, CalendarDay.day, CalendarDay.snap, CalendarDay.event_name
+    ).where(CalendarDay.dataset_id == dataset_id)
     if cutoff is not None:
-        query = query.where(DailySales.day <= cutoff)
-    rows = session.execute(query).all()
-    frame = pd.DataFrame(
-        rows,
-        columns=[
-            "id",
-            "date",
-            "d_num",
-            "sales",
-            "sell_price",
-            "snap",
-            "day_status",
-            "store_id",
-            "state_id",
-            "dept_id",
-            "cat_id",
-            "item_id",
-        ],
+        sales_query = sales_query.where(DailySales.day <= cutoff)
+        price_query = price_query.where(SeriesPrice.from_day <= cutoff)
+        calendar_query = calendar_query.where(CalendarDay.day <= cutoff)
+    dense = decode(
+        sales=pd.DataFrame(
+            session.execute(sales_query).all(),
+            columns=["series_id", "day", "d_num", "units", "returns_units", "day_status"],
+        ),
+        prices=pd.DataFrame(
+            session.execute(price_query).all(), columns=["series_id", "from_day", "price"]
+        ),
+        calendar=pd.DataFrame(
+            session.execute(calendar_query).all(),
+            columns=["store_id", "day", "snap", "event_name"],
+        ),
+        first_days={sid: first for sid, _, first, *_ in series},
+        stores={sid: store for sid, store, *_ in series},
+        implicit_zero_status=dataset.implicit_zero_status or "observed",
+        first_day=dataset.first_day,
+        last_day=dataset.last_day,
+        first_d_num=dataset.first_d_num if dataset.first_d_num is not None else 1,
+        cutoff=cutoff,
     )
+    if dense.empty:
+        return pd.DataFrame({c: pd.Series(dtype=object) for c in columns})
+    attrs = pd.DataFrame(
+        [(sid, state, dept, cat, item) for sid, _, _, state, dept, cat, item in series],
+        columns=["series_id", "state_id", "dept_id", "cat_id", "item_id"],
+    )
+    frame = dense.merge(attrs, on="series_id", how="left", sort=False)
+    frame = frame.rename(columns={"series_id": "id", "day": "date", "units": "sales"})
+    frame = frame[columns]
     frame["date"] = pd.to_datetime(frame["date"]).astype("datetime64[ns]")
     frame["sales"] = pd.to_numeric(frame["sales"], errors="coerce").astype("float64")
     frame["sell_price"] = pd.to_numeric(frame["sell_price"], errors="coerce").astype("float32")
@@ -326,14 +400,27 @@ def panel_from_db(session: Session, dataset_id: str, cutoff: date | None = None)
 
 
 def has_missing_days(session: Session, dataset_id: str) -> bool:
-    """Whether any stored day of the dataset is missing (NULL units)."""
-    query = (
+    """Whether any day of the dataset is missing (NULL units), stored or implied pre-launch."""
+    in_dataset = select(Series.id).where(Series.dataset_id == dataset_id)
+    stored = (
         select(DailySales.series_id)
-        .join(Series, Series.id == DailySales.series_id)
-        .where(Series.dataset_id == dataset_id, DailySales.units.is_(None))
+        .where(DailySales.series_id.in_(in_dataset), DailySales.units.is_(None))
         .limit(1)
     )
-    return session.execute(query).first() is not None
+    if session.execute(stored).first() is not None:
+        return True
+    dataset = session.get(Dataset, dataset_id)
+    if dataset is None or dataset.first_day is None:
+        return False
+    late = (
+        select(Series.id)
+        .where(
+            Series.dataset_id == dataset_id,
+            (Series.first_day.is_(None)) | (Series.first_day > dataset.first_day),
+        )
+        .limit(1)
+    )
+    return session.execute(late).first() is not None
 
 
 # --- calibration -----------------------------------------------------------------------------

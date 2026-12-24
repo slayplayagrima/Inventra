@@ -17,7 +17,7 @@ from sqlalchemy import func, select
 
 from inventra.config import PipelineConfig
 from inventra.db.migrate import upgrade
-from inventra.db.models import DailySales, Forecast, Series
+from inventra.db.models import Forecast, Series
 from inventra.db.session import make_engine, session_factory
 from inventra.ingest import SalesImport, import_sales
 from inventra.services import batch
@@ -116,11 +116,9 @@ def test_bill_lines_load_and_forecast(
         n_series = session.scalar(
             select(func.count()).select_from(Series).where(Series.dataset_id == lines.dataset_id)
         )
-        missing = session.scalar(
-            select(func.count()).select_from(DailySales).where(DailySales.units.is_(None))
-        )
+        missing = int(batch.panel_from_db(session, lines.dataset_id)["sales"].isna().sum())
         means = session.scalars(select(Forecast.mean).where(Forecast.model_run_id == run_id)).all()
     assert n_series == lines.gap_report["n_series_kept"]
-    assert missing > 0  # store gaps and pre-launch days are stored as missing
+    assert missing > 0  # store gaps and pre-launch days are read back as missing
     assert len(means) == n_series * batch.HORIZON
     assert min(means) >= 0.0 and np.isfinite(means).all()
