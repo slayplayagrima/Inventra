@@ -3,7 +3,8 @@
 Service levels are stored as integer basis points (`service_level_bp`, e.g. 9500 = 0.95) so
 that keys and API lookups never depend on floating-point equality. Daily sales may be missing:
 `units` is NULL exactly when `day_status` is one of the missing classes (pre-launch, store-wide
-gap, item gap, trailing gap), and such days are masked in fitting, never treated as zero.
+gap, item gap, trailing gap, or a declared weekly closing day), and such days are masked in
+fitting, never treated as zero.
 Immutability is enforced in the application (ORM events), not by the database itself.
 
 Three groups of tables:
@@ -46,8 +47,16 @@ from sqlalchemy import (
 from sqlalchemy.orm import DeclarativeBase, Mapped, Mapper, mapped_column
 
 RUN_KINDS = ("forecast", "calibration", "recommendation")
-DAY_STATUSES = ("observed", "zero_filled", "prelaunch", "store_gap", "item_gap", "trailing_gap")
-MISSING_DAY_STATUSES = ("prelaunch", "store_gap", "item_gap", "trailing_gap")
+DAY_STATUSES = (
+    "observed",
+    "zero_filled",
+    "prelaunch",
+    "store_gap",
+    "item_gap",
+    "trailing_gap",
+    "closed",
+)
+MISSING_DAY_STATUSES = ("prelaunch", "store_gap", "item_gap", "trailing_gap", "closed")
 STOCK_SOURCES = ("demo-simulated", "manual", "import", "vision-confirmed", "invoice-confirmed")
 DATASET_ORIGINS = ("benchmark", "import", "calibration-reference")
 RUN_STATUSES = ("succeeded", "failed")

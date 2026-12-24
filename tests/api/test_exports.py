@@ -16,14 +16,13 @@ from api_support import (
     import_retail,
     import_sales,
     import_stock,
-    retail_api,
     retail_bytes,
     upload_sales,
 )
 
 from inventra.services.exports import safe_cell, to_csv
 
-__all__ = ["api", "retail_api"]
+__all__ = ["api"]
 
 
 def _rows(text: str) -> list[dict[str, str]]:
@@ -50,8 +49,7 @@ def _run_pipeline(api: Api, rename: dict[str, str] | None = None) -> dict[str, s
     return {"dataset": dataset, **job["result"]}
 
 
-def test_order_list_covers_every_series_with_reasons(retail_api: Api) -> None:
-    api = retail_api
+def test_order_list_covers_every_series_with_reasons(api: Api) -> None:
     result = _run_pipeline(api)
     run = result["recommendation_run_id"]
     response = api.client.get(
@@ -103,8 +101,7 @@ def test_order_list_lists_weighed_items_without_a_quantity(api: Api) -> None:
     assert run.json()["config"]["unpriced_mask"].startswith("not applied")  # no prices here
 
 
-def test_forecast_export_uses_the_parent_forecast_run(retail_api: Api) -> None:
-    api = retail_api
+def test_forecast_export_uses_the_parent_forecast_run(api: Api) -> None:
     result = _run_pipeline(api)
     response = api.client.get(
         f"/api/v1/exports/{result['recommendation_run_id']}/forecasts.csv", headers=HEADERS
@@ -117,8 +114,7 @@ def test_forecast_export_uses_the_parent_forecast_run(retail_api: Api) -> None:
     assert "unpriced_mask" not in run["config"]  # the bill lines carry prices
 
 
-def test_unsupported_settings_and_unknown_runs_are_404(retail_api: Api) -> None:
-    api = retail_api
+def test_unsupported_settings_and_unknown_runs_are_404(api: Api) -> None:
     result = _run_pipeline(api)
     run = result["recommendation_run_id"]
     bad = api.client.get(
@@ -128,8 +124,7 @@ def test_unsupported_settings_and_unknown_runs_are_404(retail_api: Api) -> None:
     assert api.client.get("/api/v1/exports/nope/orders.csv", headers=HEADERS).status_code == 404
 
 
-def test_spreadsheet_formulas_in_ids_are_neutralised(retail_api: Api) -> None:
-    api = retail_api
+def test_spreadsheet_formulas_in_ids_are_neutralised(api: Api) -> None:
     rename = {"20725": "=HYPERLINK(1)", "22386": "+SUM(A1)", "21212": "@cmd"}
     result = _run_pipeline(api, rename)
     response = api.client.get(
@@ -159,8 +154,7 @@ def test_a_second_job_while_one_runs_gets_409(api: Api) -> None:
     assert response.status_code == 409
 
 
-def test_a_job_without_stock_fails_and_says_why(retail_api: Api) -> None:
-    api = retail_api
+def test_a_job_without_stock_fails_and_says_why(api: Api) -> None:
     dataset = import_retail(api).json()["dataset_id"]
     import_calibration(api)
     job = api.client.post("/api/v1/jobs/forecast", headers=HEADERS, json={"dataset_id": dataset})

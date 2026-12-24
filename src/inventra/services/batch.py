@@ -700,6 +700,7 @@ def run_forecast(
                 6,
             ),
             "prelaunch_day_share": round(float((panel["day_status"] == "prelaunch").mean()), 6),
+            "closed_day_share": round(float((panel["day_status"] == "closed").mean()), 6),
             "segment_counts": {
                 str(k): int(v) for k, v in segments["segment"].astype(str).value_counts().items()
             },

@@ -44,9 +44,14 @@ This rebuilds the extract from the downloaded workbook and compares it byte for 
 
 ## What the data shows
 
-- **Saturdays:** the retailer does not trade on Saturdays. The period has 19 store-wide closed
-  days (17 Saturdays and 2 UK bank holidays), so the import is rejected under the default closure
-  allowance of 7; the tests that forecast raise the allowance to 19.
-- **Header names:** the column names (`StockCode`, `Quantity`, `InvoiceDate`, `Price`, `Invoice`)
-  need an explicit column mapping.
+- **Saturdays:** the retailer does not trade on Saturdays. The period has 19 store-wide days
+  without sales (17 Saturdays and 2 UK bank holidays). Undeclared, the import is rejected under
+  the default closure allowance of 7. With `closed_weekdays=SAT` the 17 Saturdays are `closed`
+  and the 2 bank holidays remain store gaps, within the allowance. The preview suggests `SAT`.
+- **Cancellations:** cancellation bills start with `C`, and the preview suggests
+  `return_bill_prefix=C`. This extract has no negative lines on other bills; the full workbook
+  has some (stock adjustments), which that prefix keeps out of returns.
+- **Header names:** the preview suggests the mapping for `StockCode`, `Quantity`,
+  `InvoiceDate`, `Price` and `Invoice`; the import uses it when it is sent back as
+  `column_mapping`.
 - **Timestamps:** they have no UTC offset, so the import needs `timezone=Europe/London`.

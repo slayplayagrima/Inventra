@@ -2,7 +2,8 @@
 
 from api_support import (
     HEADERS,
-    RETAIL_CLOSED_DAYS,
+    RETAIL,
+    RETAIL_EMPTY_DAYS,
     RETAIL_STORE,
     Api,
     api,
@@ -50,10 +51,29 @@ def test_a_rejected_file_explains_why(api: Api) -> None:
 
 
 def test_store_gaps_over_the_allowance_are_rejected(api: Api) -> None:
-    # Real data: the retailer is closed on Saturdays, which the default allowance (7) rejects.
-    response = import_retail(api)
+    # Real data: undeclared, the retailer's closed Saturdays exceed the default allowance (7).
+    response = import_retail(api, closed_weekdays="")
     assert response.status_code == 422
-    assert response.json()["details"]["stores"] == {RETAIL_STORE: RETAIL_CLOSED_DAYS}
+    assert response.json()["details"]["stores"] == {RETAIL_STORE: RETAIL_EMPTY_DAYS}
+    declared = import_retail(api)
+    assert declared.status_code == 201, declared.text
+    report = declared.json()["gap_report"]
+    assert report["closed_weekdays"] == ["SAT"]
+    assert report["lines"]["return_bill_prefix"] == "C"
+
+
+def test_the_preview_suggests_closing_days_and_the_return_prefix(api: Api) -> None:
+    response = api.client.post(
+        "/api/v1/imports/sales/preview",
+        headers=HEADERS,
+        files={"file": ("lines.csv", RETAIL.read_bytes(), "text/csv")},
+        data={"format": "lines", "timezone": "Europe/London"},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["suggested_closed_weekdays"] == ["SAT"]
+    assert body["suggested_return_bill_prefix"] == "C"
+    assert body["suggested_mapping"]["item_id"] == "StockCode"
 
 
 def test_uploads_above_the_size_limit_get_413(api: Api) -> None:
