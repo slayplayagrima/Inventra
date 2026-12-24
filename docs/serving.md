@@ -7,7 +7,8 @@ and starts batch jobs in the background.
 ## Data flow
 
 ```text
-prepared panel (Step 1) or client import (CSV/.xlsx) ──load──► datasets / stores / products / series / daily_sales
+prepared panel (Step 1) or client import (CSV/.xlsx) ──load──► datasets / stores / products / series /
+                                                    daily_sales, series_prices, calendar_days (compact)
 Step 6 study ──export──► artifacts/inventory_calibration_<hash12>.json ──import──► calibration run
 daily_sales ≤ cutoff ──Kalman LL+S7 (models.selection default)──► forecast run
                                                     (series_fits + 28-day forecasts)
@@ -81,8 +82,9 @@ forecast run + calibration run + current stock ──order-up-to policy──►
 
 Imported datasets can have missing days:
 
-- **Storage:** `daily_sales.units` is NULL, and `day_status` says why (`prelaunch`,
-  `store_gap`, `item_gap`, `trailing_gap`; `zero_filled` marks policy zeros).
+- **Storage:** a missing day has NULL units, and `day_status` says why (`prelaunch`,
+  `store_gap`, `item_gap`, `trailing_gap`; `zero_filled` marks policy zeros). Store gaps and
+  item gaps always have a stored row; pre-launch days are implied (see below).
 - **Units and returns (migration 0003):**
   - `daily_sales.units` is a float holding gross units sold, in the series' unit
     (`series.unit`: piece, kg or l). On the M5 sample the migrated database was 0.4% larger
@@ -98,6 +100,45 @@ Imported datasets can have missing days:
 
 See [api.md](api.md#missing-days-the-policy-is-explicit).
 
+## Compact sales storage (migration 0004)
+
+Most days of most items have no sales, so daily sales are not stored one row per day.
+`inventra.db.sparse` encodes a dense panel when it is loaded, and decodes it again in
+`panel_from_db`. Always read sales through `panel_from_db`, never from `daily_sales` alone.
+
+- **Implied rows (not stored):**
+  - days before a series' first day (`series.first_day`) are pre-launch: NULL units, status
+    `prelaunch`;
+  - from that day on, a day without a row is a zero with the dataset's implied zero status
+    (`datasets.implicit_zero_status`). This is the most common zero status in the dataset:
+    `observed` for daily files that list zero days, `zero_filled` for bill lines.
+- **Stored rows (`daily_sales`):** every other day: units above zero, a missing day, returns,
+  or a zero with a different status. So provenance is kept: a dataset with both observed and
+  zero-filled zeros stores the less common kind explicitly.
+- **Prices (`series_prices`):** one row per price change. A run lasts until the next change, and
+  an unknown price is a run with NULL price.
+- **Calendar (`calendar_days`):** SNAP flag and event per store and day.
+- **Day numbers:** `d_num` counts from `datasets.first_d_num` on the dataset's first day.
+- **Loading refuses** a panel where a series misses a day, `d_num` skips, or SNAP and events
+  differ between items of one store on one day.
+
+Measured:
+
+| | Before | After |
+|---|---|---|
+| M5 sample rows (500 series x 1,941 days) | 970,500 daily rows | 470,251 sales + 1,900 price + 5,823 calendar rows |
+| Fresh database with the M5 sample only (after VACUUM) | 119.3 MB | 53.6 MB |
+| Loading the M5 sample | 7.4 s | 3.9 to 4.2 s (two runs) |
+| `panel_from_db` on the M5 sample | 4.7 s | 1.9 to 2.0 s (two runs) |
+| Migrating a copy of `data/inventra.db` (with its forecast and recommendation runs) | 127.3 MB | 65.6 MB, upgrade 7.3 to 7.4 s |
+
+The "before" figures are one run each, all on one Mac. Very small datasets do not shrink: a test database with eight small imports grew from 0.7 to 0.8 MB, because the two new tables add a fixed overhead. Checks on every fixture, the tiny M5 dataset and the full
+M5 sample confirm that `panel_from_db` returns exactly the same frame as before. On the migrated
+copy, all 14,000 M5 forecasts were identical to the stored run (largest difference 0.0).
+
+The 3,000,000-row import limit (`max_panel_rows`) is unchanged. It bounds memory during
+forecasting, which still works on the dense panel.
+
 ## Running it
 
 ```bash
@@ -112,10 +153,10 @@ The calibration file comes from:
 uv run python -m inventra.inventory.study --panel … --export-calibration …
 ```
 
-Schema changes go through Alembic (`src/inventra/db/migrations`, revisions 0001 to 0003). Only
+Schema changes go through Alembic (`src/inventra/db/migrations`, revisions 0001 to 0004). Only
 portable SQLAlchemy types are used. At runtime, SQLite foreign keys are enforced, with a 30 s
 lock wait. Migrations run with a plain engine, because SQLite table rebuilds need foreign keys
-off. Downgrading 0003 is refused while any stored units are fractional. `inventra-batch init-db` or `inventra-api` applies them.
+off. Downgrading 0004 writes every dense row back, so nothing is lost; on the M5 copy it took 8.0 s. Downgrading 0003 is refused while any stored units are fractional. `inventra-batch init-db` or `inventra-api` applies them.
 
 ## Scope and limits
 
