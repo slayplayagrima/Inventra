@@ -5,10 +5,12 @@ from api_support import (
     Api,
     api,
     calibration_bytes,
+    fixture_bytes,
     import_calibration,
     import_sales,
     import_stock,
     sales_frame,
+    upload_sales,
 )
 
 __all__ = ["api"]
@@ -81,3 +83,78 @@ def test_calibration_import_and_validation(api: Api) -> None:
     assert ok.json()["dataset_id"] == "benchmark0000"
     bad = import_calibration(api, calibration_bytes().replace(b'"validated"', b'"great"'))
     assert bad.status_code == 422 and bad.json()["detail"] == "invalid file content"
+
+
+def test_excel_and_bill_line_files_import_with_their_options(api: Api) -> None:
+    excel = upload_sales(api, "daily.xlsx", missing_day_policy="zero", sheet="Sales")
+    assert excel.status_code == 201, excel.text
+    assert excel.json()["gap_report"]["file"]["file_type"] == "xlsx"
+    lines = upload_sales(
+        api,
+        "lines_returns.csv",
+        missing_day_policy="zero",
+        format="lines",
+        timezone="Asia/Kolkata",
+    )
+    assert lines.status_code == 201, lines.text
+    report = lines.json()["gap_report"]
+    assert report["format"] == "lines" and report["returns"]["units_returned"] == 2.0
+    detail = api.client.get(f"/api/v1/datasets/{lines.json()['dataset_id']}", headers=HEADERS)
+    assert detail.json()["import_format"] == "lines"
+    assert detail.json()["import_options"]["timezone"] == "Asia/Kolkata"
+
+
+def test_import_options_are_validated(api: Api) -> None:
+    no_zone = upload_sales(api, "lines_returns.csv", missing_day_policy="zero", format="lines")
+    assert no_zone.status_code == 422
+    assert "need timezone" in no_zone.json()["detail"]
+    bad_format = upload_sales(
+        api, "daily_ddmm.csv", missing_day_policy="zero", date_format="DD/MM/YY"
+    )
+    assert bad_format.status_code == 422
+    ambiguous = upload_sales(api, "daily_ddmm.csv", missing_day_policy="zero")
+    assert ambiguous.status_code == 422 and "ambiguous" in ambiguous.json()["detail"]
+    day_first = upload_sales(
+        api, "daily_ddmm.csv", missing_day_policy="zero", date_format="DD/MM/YYYY"
+    )
+    assert day_first.status_code == 201
+    assert day_first.json()["gap_report"]["first_day"] == "2025-04-03"
+
+
+def test_preview_suggests_a_mapping_and_saves_nothing(api: Api) -> None:
+    response = upload_sales(
+        api, "export_headers.csv", path="/api/v1/imports/sales/preview", format="lines"
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["saved"] is False and body["errors"] == []
+    assert body["suggested_mapping"]["units"] == "Qty"
+    assert len(body["sample"]) == 3
+    assert api.client.get("/api/v1/datasets", headers=HEADERS).json() == []
+    unauthorised = api.client.post(
+        "/api/v1/imports/sales/preview",
+        files={"file": ("x.csv", b"date,store_id,item_id,units\n", "text/csv")},
+    )
+    assert unauthorised.status_code == 401
+
+
+def test_weighed_items_get_forecasts_but_no_recommendation(api: Api) -> None:
+    dataset = upload_sales(api, "lines_kg.csv", missing_day_policy="zero", format="lines")
+    assert dataset.status_code == 201, dataset.text
+    dataset_id = dataset.json()["dataset_id"]
+    assert import_stock(api, dataset_id, fixture_bytes("stock_kg.csv")).status_code == 201
+    assert import_calibration(api).status_code == 201
+    started = api.client.post(
+        "/api/v1/jobs/forecast", headers=HEADERS, json={"dataset_id": dataset_id}
+    )
+    assert started.status_code == 202, started.text
+    api.runner.wait(started.json()["id"], timeout=120)
+    job = api.client.get(f"/api/v1/jobs/{started.json()['id']}", headers=HEADERS).json()
+    assert job["status"] == "succeeded", job
+    run = api.client.get(
+        f"/api/v1/runs/{job['result']['recommendation_run_id']}", headers=HEADERS
+    ).json()
+    skipped = run["metrics"]["unit_not_calibrated"]
+    assert skipped["count"] == 2
+    assert [s.rsplit(":", 1)[1] for s in skipped["series"]] == ["MILK", "ONION"]
+    assert run["metrics"]["insufficient_history"]["count"] == 1  # EGG12: 2 days < 56

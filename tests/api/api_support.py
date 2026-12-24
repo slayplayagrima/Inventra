@@ -22,6 +22,7 @@ from inventra.services.jobs import JobRunner
 # Generated per test session: no key-like literal in the repository (keeps gitleaks clean).
 API_KEY = secrets.token_urlsafe(24)
 HEADERS = {"X-API-Key": API_KEY}
+FIXTURES = Path(__file__).resolve().parents[1] / "ingest" / "fixtures"
 START = pd.Timestamp("2024-01-01")
 DAYS = 100
 
@@ -114,6 +115,21 @@ def import_sales(api: Api, frame: pd.DataFrame, policy: str = "missing") -> Any:
         headers=HEADERS,
         files={"file": ("sales.csv", csv_bytes(frame), "text/csv")},
         data={"missing_day_policy": policy},
+    )
+
+
+def fixture_bytes(name: str) -> bytes:
+    """A hand-written fixture file from tests/ingest/fixtures."""
+    return (FIXTURES / name).read_bytes()
+
+
+def upload_sales(api: Api, name: str, path: str = "/api/v1/imports/sales", **form: str) -> Any:
+    """Post a fixture file to a sales endpoint with the given form fields."""
+    return api.client.post(
+        path,
+        headers=HEADERS,
+        files={"file": (name, fixture_bytes(name), "application/octet-stream")},
+        data=form,
     )
 
 

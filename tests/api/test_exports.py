@@ -8,10 +8,12 @@ from api_support import (
     HEADERS,
     Api,
     api,
+    fixture_bytes,
     import_calibration,
     import_sales,
     import_stock,
     sales_frame,
+    upload_sales,
 )
 
 from inventra.services.exports import safe_cell, to_csv
@@ -59,6 +61,31 @@ def test_order_list_covers_every_series_with_reasons(api: Api) -> None:
     assert all(r["stock_source"] == "import" for r in ok)
     assert sum(r["status"] == "no stock position" for r in rows) == 4
     assert {r["order_quantity"] for r in rows if r["status"] != "ok"} == {""}
+
+
+def test_order_list_lists_weighed_items_without_a_quantity(api: Api) -> None:
+    dataset = upload_sales(api, "lines_kg.csv", missing_day_policy="zero", format="lines")
+    assert dataset.status_code == 201, dataset.text
+    dataset_id = dataset.json()["dataset_id"]
+    assert import_stock(api, dataset_id, fixture_bytes("stock_kg.csv")).status_code == 201
+    assert import_calibration(api).status_code == 201
+    started = api.client.post(
+        "/api/v1/jobs/forecast", headers=HEADERS, json={"dataset_id": dataset_id}
+    )
+    assert started.status_code == 202, started.text
+    api.runner.wait(started.json()["id"], timeout=120)
+    job = api.client.get(f"/api/v1/jobs/{started.json()['id']}", headers=HEADERS).json()
+    assert job["status"] == "succeeded", job
+    response = api.client.get(
+        f"/api/v1/exports/{job['result']['recommendation_run_id']}/orders.csv",
+        headers=HEADERS,
+        params={"lead_time_days": 7, "service_level": 0.95},
+    )
+    assert response.status_code == 200, response.text
+    weighed = [r for r in _rows(response.text) if r["status"] == "unit not calibrated"]
+    assert [r["item_id"] for r in weighed] == ["MILK", "ONION"]
+    assert {r["order_quantity"] for r in weighed} == {""}
+    assert {r["safety_stock"] for r in weighed} == {""}
 
 
 def test_forecast_export_uses_the_parent_forecast_run(api: Api) -> None:

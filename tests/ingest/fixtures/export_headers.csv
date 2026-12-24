@@ -1,0 +1,4 @@
+Bill No,Bill Date,Branch,Item Code,Qty,Rate,UOM,Txn Type
+INV-001,2024-03-01,MAIN,ATTA10,1,450.00,pcs,Sale
+INV-001,2024-03-01,MAIN,SUGAR,2.5,48.00,kg,Sale
+INV-002,2024-03-02,MAIN,ATTA10,1,450.00,pcs,Return
