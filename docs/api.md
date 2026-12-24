@@ -28,7 +28,8 @@ INVENTRA_API_KEY=<a long random string> uv run inventra-api
    - `date_format`;
    - `timezone`;
    - `closed_weekdays` (for example `SAT`);
-   - `return_bill_prefix` (bill lines only, for example `C`).
+   - `return_bill_prefix` (bill lines only, for example `C`);
+   - `apply_item_aliases` (`true` to rewrite old item codes with the stored SKU aliases).
 2. `POST /api/v1/imports/stock`: stock counts for that dataset.
 3. `POST /api/v1/imports/calibration`: a calibration export from the Step 6 study.
 4. `POST /api/v1/jobs/forecast` with `{"dataset_id": …}`, then poll `GET /api/v1/jobs/{id}`.
@@ -37,6 +38,8 @@ INVENTRA_API_KEY=<a long random string> uv run inventra-api
    - `GET /api/v1/exports/{recommendation_run_id}/forecasts.csv`
 
 Provenance: `GET /api/v1/datasets[/{id}]` (with the gap report) and `GET /api/v1/runs[/{id}]`.
+
+Catalog and supply data (not yet used by order quantities): see [Catalog](#catalog).
 
 ## Sales import format
 
@@ -155,6 +158,22 @@ Stock precedence:
 
 Demo stock is written only when a job asks for it (`seed_demo_stock: true`), and never for a
 series that already has a real count.
+
+## Catalog
+
+Items, SKU aliases, suppliers, supply terms (pack size, MOQ, cost, lead time), open orders and
+dated stock counts. The file contents and rules are in
+[data-contract.md](data-contract.md#catalog-and-supply-files). Order quantities do not use
+them yet; the planner step (R1b) will.
+
+| Endpoint | What it does |
+| --- | --- |
+| `POST /api/v1/catalog/{kind}` | validate and store one file; `kind` is `items`, `item-aliases`, `suppliers`, `supplier-items`, `open-orders` or `stock-counts`. Form fields: `file`, `column_mapping`, `sheet`, `date_format`, `as_of_day` (the open-orders snapshot day, or the count day for undated counts; default today, UTC). Returns 201 with the import id and report, or 422 with the reason and row numbers. |
+| `POST /api/v1/catalog/{kind}/preview` | check the first 20 rows against what is stored, with a suggested mapping; saves nothing |
+| `GET /api/v1/catalog/items` | items in id order (`limit`, `offset`) |
+| `GET /api/v1/catalog/items/{item_id}` | the item with its aliases, supply terms (preferred first, with the effective lead time), the current open-order lines and the latest count per store |
+| `GET /api/v1/catalog/suppliers` | suppliers in id order |
+| `GET /api/v1/catalog/imports` | accepted catalog files, newest first, with their reports |
 
 ## Calibration status on imported data
 

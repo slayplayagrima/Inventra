@@ -23,8 +23,9 @@ forecast run + calibration run + current stock ──order-up-to policy──►
   succeeded runs, so they never see a partial run. On any error everything rolls back, and a
   separate "failed" run is recorded with the error.
 - **Immutable runs.** `model_runs`, `series_fits`, `forecasts`, `calibration_entries`,
-  `recommendations` and `inventory_snapshots` refuse updates and deletes at the ORM level. New
-  information means a new run or a new snapshot.
+  `recommendations` and `inventory_snapshots` refuse updates and deletes at the ORM level, as do
+  the catalog's `catalog_imports`, `open_order_lines` and `stock_counts`. New information means
+  a new run, a new snapshot or a new count.
 - **Every output references a run.** Forecasts, fits, calibration entries and recommendations
   carry `model_run_id`. Recommendation runs also reference their parent forecast and
   calibration runs, and each recommendation references its exact calibration entry and stock
@@ -153,10 +154,10 @@ The calibration file comes from:
 uv run python -m inventra.inventory.study --panel … --export-calibration …
 ```
 
-Schema changes go through Alembic (`src/inventra/db/migrations`, revisions 0001 to 0004). Only
+Schema changes go through Alembic (`src/inventra/db/migrations`, revisions 0001 to 0005). Only
 portable SQLAlchemy types are used. At runtime, SQLite foreign keys are enforced, with a 30 s
 lock wait. Migrations run with a plain engine, because SQLite table rebuilds need foreign keys
-off. Downgrading 0004 writes every dense row back, so nothing is lost; on the M5 copy it took 8.0 s. Downgrading 0003 is refused while any stored units are fractional. `inventra-batch init-db` or `inventra-api` applies them.
+off. Downgrading 0004 writes every dense row back, so nothing is lost; on the M5 copy it took 8.0 s. Downgrading 0003 is refused while any stored units are fractional. 0005 only adds the catalog and supply tables; on a copy of the local database (at 0004) upgrading took 0.27 s and downgrading 0.01 s, and every existing table was identical afterwards. Downgrading 0005 drops the catalog and supply data. `inventra-batch init-db` or `inventra-api` applies them.
 
 ## Scope and limits
 
