@@ -46,10 +46,13 @@ RETAIL_FORM = {
             "bill_id": "Invoice",
         }
     ),
+    # The retailer does not trade on Saturdays; cancellations are bills starting with "C".
+    "closed_weekdays": "SAT",
+    "return_bill_prefix": "C",
 }
-# The retailer does not trade on Saturdays: the extract has 19 store-wide closed days (17
-# Saturdays and 2 bank holidays), above the default allowance of 7.
-RETAIL_CLOSED_DAYS = 19
+# Without closed_weekdays, the extract has 19 store-wide days without sales (17 Saturdays and 2
+# bank holidays), above the default closure allowance of 7.
+RETAIL_EMPTY_DAYS = 19
 
 
 @dataclass
@@ -88,14 +91,6 @@ def api(tmp_path: Path) -> Iterator[Api]:
         yield built
 
 
-@pytest.fixture
-def retail_api(tmp_path: Path) -> Iterator[Api]:
-    """As `api`, with a closure allowance that accepts the retailer's closed Saturdays."""
-    built = build_api(make_settings(tmp_path, closure_day_allowance=RETAIL_CLOSED_DAYS))
-    with built.client:
-        yield built
-
-
 def daily_frame() -> pd.DataFrame:
     """The hand-written daily fixture: every store x item pair recorded on 20 days."""
     return pd.read_csv(
@@ -111,12 +106,12 @@ def retail_bytes(rename: dict[str, str] | None = None) -> bytes:
     return frame.to_csv(index=False, lineterminator="\n").encode()
 
 
-def import_retail(api: Api, body: bytes | None = None) -> Any:
+def import_retail(api: Api, body: bytes | None = None, **form: str) -> Any:
     return api.client.post(
         "/api/v1/imports/sales",
         headers=HEADERS,
         files={"file": ("lines.csv", body or RETAIL.read_bytes(), "text/csv")},
-        data=RETAIL_FORM,
+        data={**RETAIL_FORM, **form},
     )
 
 

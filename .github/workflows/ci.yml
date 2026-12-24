@@ -52,10 +52,7 @@ jobs:
           KEY="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
           echo "::add-mask::$KEY"
           echo "INVENTRA_API_KEY=$KEY" >> "$GITHUB_ENV"
-          # The smoke import is real bill lines from a retailer closed on Saturdays (19 closed
-          # days in the extract), above the default closure allowance of 7.
-          docker run -d --name inventra -e INVENTRA_API_KEY="$KEY" \
-            -e INVENTRA_CLOSURE_DAY_ALLOWANCE=19 -p 7860:7860 inventra:ci
+          docker run -d --name inventra -e INVENTRA_API_KEY="$KEY" -p 7860:7860 inventra:ci
 
       - name: Smoke test the API
         run: |
@@ -77,13 +74,15 @@ jobs:
           curl -fsS "$BASE_URL/openapi.json" | grep -q "data resets" \
             || { echo "FAIL: demo-reset notice missing from /openapi.json"; exit 1; }
           echo "ok: demo-reset notice present"
-          # Real bill lines (UCI Online Retail II, CC BY 4.0): tests/fixtures/online_retail_ii
+          # Real bill lines (UCI Online Retail II, CC BY 4.0): tests/fixtures/online_retail_ii.
+          # The shop is closed on Saturdays; cancellation bills start with "C".
           SALES=tests/fixtures/online_retail_ii/lines.csv
           MAPPING='{"item_id":"StockCode","units":"Quantity","timestamp":"InvoiceDate","sell_price":"Price","bill_id":"Invoice"}'
           expect "sales import" "$(status -H "X-API-Key: $INVENTRA_API_KEY" \
             -F "file=@$SALES;type=text/csv" --form-string missing_day_policy=zero \
             --form-string format=lines --form-string timezone=Europe/London \
             --form-string "column_mapping=$MAPPING" \
+            --form-string closed_weekdays=SAT --form-string return_bill_prefix=C \
             "$BASE_URL/api/v1/imports/sales")" 201
 
       - name: Check user and build provenance
