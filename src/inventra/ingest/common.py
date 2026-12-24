@@ -9,7 +9,16 @@ import pandas as pd
 from inventra.config import Settings
 
 REPORT_SAMPLE = 50
-ID_LIMITS = {"store_id": 20, "item_id": 60, "dept_id": 40, "cat_id": 40, "state_id": 10}
+ID_LIMITS = {
+    "store_id": 20,
+    "item_id": 60,
+    "dept_id": 40,
+    "cat_id": 40,
+    "state_id": 10,
+    "supplier_id": 40,
+    "alias_code": 60,
+    "order_ref": 60,
+}
 DateFormat = Literal[
     "YYYY-MM-DD", "DD/MM/YYYY", "MM/DD/YYYY", "DD-MM-YYYY", "DD.MM.YYYY", "YYYY/MM/DD"
 ]

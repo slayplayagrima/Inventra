@@ -19,7 +19,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 import inventra
 from inventra.api.deps import require_api_key
-from inventra.api.routers import exports, health, imports, provenance
+from inventra.api.routers import catalog, exports, health, imports, provenance
 from inventra.config import PipelineConfig, Settings
 from inventra.db.migrate import upgrade
 from inventra.db.session import make_engine, session_factory
@@ -39,6 +39,9 @@ which understates demand during stockouts.
 
 Workflow: import sales (`missing_day_policy` is required) → import stock counts → import a
 calibration export → start a forecast job → download the order list and forecasts.
+
+Catalog and supply files (items, SKU aliases, suppliers, supply terms, open orders and dated
+stock counts) are stored under /api/v1/catalog. Order quantities do not use them yet.
 """
 
 
@@ -104,6 +107,7 @@ def create_app(
     app.include_router(imports.router, dependencies=protected)
     app.include_router(provenance.router, dependencies=protected)
     app.include_router(exports.router, dependencies=protected)
+    app.include_router(catalog.router, dependencies=protected)
     return app
 
 

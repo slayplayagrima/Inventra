@@ -29,7 +29,7 @@ from inventra.ingest import (
     import_stock,
     preview_sales,
 )
-from inventra.services import batch
+from inventra.services import batch, catalog
 
 router = APIRouter(prefix="/api/v1/imports", tags=["imports"])
 MAPPING_HELP = (
@@ -58,6 +58,13 @@ ClosedWeekdaysForm = Annotated[
         description="weekdays the shop is always closed, such as SAT or SAT,SUN; store-wide days "
         "without sales on them are 'closed' and do not count as gaps (never guessed; the preview "
         "suggests them)",
+    ),
+]
+ApplyAliasesForm = Annotated[
+    bool,
+    Form(
+        description="rewrite old item codes to their catalog item using the stored SKU aliases "
+        "before building daily totals (the aliases that matched join the dataset id)"
     ),
 ]
 ReturnPrefixForm = Annotated[
@@ -112,11 +119,16 @@ def import_sales_csv(
     timezone: TimezoneForm = None,
     closed_weekdays: ClosedWeekdaysForm = None,
     return_bill_prefix: ReturnPrefixForm = None,
+    apply_item_aliases: ApplyAliasesForm = False,
 ) -> SalesImportOut:
     """Import sales as a new, content-addressed dataset (idempotent).
 
     Demand is gross units sold; returns are stored separately and never subtracted.
     """
+    aliases = None
+    if apply_item_aliases:
+        with factory() as session:
+            aliases = catalog.item_aliases(session)
     result = import_sales(
         file.file.read(),
         missing_day_policy=missing_day_policy,
@@ -128,6 +140,7 @@ def import_sales_csv(
         timezone=timezone,
         closed_weekdays=closed_weekdays,
         return_bill_prefix=return_bill_prefix,
+        item_aliases=aliases,
     )
     with factory() as session:
         created = session.get(Dataset, result.dataset_id) is None

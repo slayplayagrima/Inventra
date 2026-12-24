@@ -480,9 +480,15 @@ def import_sales(
     timezone: str | None = None,
     closed_weekdays: str | None = None,
     return_bill_prefix: str | None = None,
+    item_aliases: dict[str, str] | None = None,
     max_uncompressed_bytes: int = MAX_UNCOMPRESSED_BYTES,
 ) -> SalesImport:
-    """Validate a sales file (CSV or .xlsx) and build a dense panel with explicit day statuses."""
+    """Validate a sales file (CSV or .xlsx) and build a dense panel with explicit day statuses.
+
+    `item_aliases` (old code -> catalog item) rewrites item codes before anything else, so a
+    renamed or merged SKU keeps its history. Only the aliases that matched a row join the
+    dataset id, so storing unrelated aliases never changes it.
+    """
     if missing_day_policy not in ("zero", "missing"):
         raise ImportRejectedError("missing_day_policy must be 'zero' or 'missing'")
     _check_options(format, date_format)
@@ -514,7 +520,21 @@ def import_sales(
         raise ImportRejectedError("file has no data rows")
     frame = frame.rename(columns={source: name for name, source in mapping.items()})
     rows_in_file = len(frame)
+    applied: dict[str, str] = {}
+    alias_info: dict[str, Any] | None = None
+    if item_aliases is not None:
+        codes = frame["item_id"].str.strip()
+        hit = codes.isin(set(item_aliases))
+        applied = {c: item_aliases[c] for c in sorted(set(codes[hit]))}
+        frame["item_id"] = codes.where(~hit, codes.map(applied))
+        alias_info = {
+            "rows_rewritten": int(hit.sum()),
+            "aliases_applied": dict(list(applied.items())[:REPORT_SAMPLE]),
+            "n_aliases_applied": len(applied),
+        }
     frame, parse_info = _parse(frame, format, date_format, tz, prefix)
+    if alias_info is not None:
+        parse_info["item_aliases"] = alias_info
     if frame.empty:
         raise ImportRejectedError("file has no sales or return lines (only stock adjustments)")
     if format == "lines":
@@ -523,10 +543,10 @@ def import_sales(
     else:
         duplicated = frame.duplicated(["store_id", "item_id", "date"], keep=False)
         if duplicated.any():
-            raise ImportRejectedError(
-                "duplicate rows for the same store, item and date",
-                {"rows": bad_rows(duplicated)},
-            )
+            message = "duplicate rows for the same store, item and date"
+            if applied:
+                message += " (after applying item aliases: an old and a new code on one day)"
+            raise ImportRejectedError(message, {"rows": bad_rows(duplicated)})
         _check_attributes(frame)
     options: dict[str, Any] = {
         "format": format,
@@ -541,6 +561,10 @@ def import_sales(
     if prefix is not None:
         options["return_bill_prefix"] = prefix
         extra["return_bill_prefix"] = prefix
+    if item_aliases is not None:
+        options["apply_item_aliases"] = True
+    if applied:
+        extra["item_aliases"] = applied
     return _build(
         frame, mapping, missing_day_policy, limits, rows_in_file, parse_info, options, closed, extra
     )
