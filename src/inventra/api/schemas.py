@@ -1,7 +1,7 @@
 """Response and request models. All timestamps are returned as timezone-aware UTC."""
 
 from datetime import UTC, date, datetime
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
@@ -127,10 +127,23 @@ class ForecastJobIn(BaseModel):
     calibration_run_id: str | None = Field(
         default=None, description="defaults to the newest calibration run"
     )
-    case_pack: int = Field(default=1, ge=1, le=10_000)
+    case_pack: int = Field(
+        default=1, ge=1, le=10_000, description="grid planner only; the supply planner uses packs"
+    )
     seed_demo_stock: bool = Field(
         default=False,
         description="write labelled demo stock (not a real count) for series without a count",
+    )
+    planner: Literal["grid", "supply"] = Field(
+        default="grid",
+        description="grid: every calibrated lead time and service level with case_pack; supply: "
+        "each item's supplier terms, stock counts and open orders at service_level",
+    )
+    service_level: float = Field(
+        default=0.95,
+        gt=0.0,
+        lt=1.0,
+        description="supply planner only; must be a service level of the calibration run",
     )
 
 
@@ -147,3 +160,77 @@ class JobOut(BaseModel):
     finished_at: UtcDatetime | None = None
     result: dict[str, Any]
     error: str | None = None
+
+
+class CatalogImportOut(BaseModel):
+    """An accepted catalog or supply file and its validation report."""
+
+    import_id: str
+    kind: str
+    report: dict[str, Any] = Field(
+        description="what was read, with n_inserted, n_updated and n_unchanged rows"
+    )
+    file_name: str | None = None
+    content_sha256: str | None = None
+    created_at: UtcDatetime | None = None
+
+
+class CatalogPreviewOut(BaseModel):
+    """How the first rows of a catalog or supply file would be read. Nothing is saved."""
+
+    saved: bool = False
+    kind: str
+    note: str
+    suggested_mapping: dict[str, str]
+    mapping_used: dict[str, str] | None = None
+    sample: list[dict[str, Any]]
+    report: dict[str, Any] | None = None
+    errors: list[dict[str, Any]]
+
+
+class CatalogItemOut(BaseModel):
+    """A catalog item."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    item_id: str
+    name: str
+    unit: str
+    dept_id: str | None = None
+    cat_id: str | None = None
+    status: str
+    updated_at: UtcDatetime
+
+
+class SupplierOut(BaseModel):
+    """A supplier and its default terms."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    supplier_id: str
+    name: str
+    currency: str | None = None
+    min_order_value: float | None = None
+    default_lead_time_days: int | None = None
+    order_weekdays: str | None = None
+    updated_at: UtcDatetime
+
+
+class ItemDetailOut(BaseModel):
+    """An item with its aliases, supply terms, current open orders and latest counts."""
+
+    item_id: str
+    name: str
+    unit: str
+    dept_id: str | None = None
+    cat_id: str | None = None
+    status: str
+    aliases: list[dict[str, Any]]
+    suppliers: list[dict[str, Any]] = Field(
+        description="supply terms, preferred first; effective_lead_time_days falls back to the "
+        "supplier's default"
+    )
+    open_orders: dict[str, Any] = Field(
+        description="lines of the current snapshot (newest as_of_day) for this item"
+    )
+    stock_counts: list[dict[str, Any]] = Field(description="the latest count in each store")

@@ -52,6 +52,8 @@ class PipelineRequest:
     case_pack: int = 1
     min_observed_days: int = batch.MIN_OBSERVED_DAYS
     seed_demo_stock: bool = False
+    planner: Literal["grid", "supply"] = "grid"
+    service_level: float = 0.95
 
 
 class JobRunner:
@@ -131,5 +133,7 @@ class JobRunner:
             calibration_run_id,
             case_pack=request.case_pack,
             min_observed_days=request.min_observed_days,
+            planner=request.planner,
+            service_level=request.service_level,
         )
         job.result["calibration_run_id"] = calibration_run_id

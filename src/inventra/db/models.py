@@ -22,6 +22,10 @@ Three groups of tables:
 - **Stock positions:** `inventory_snapshots`, append-only. The newest snapshot per series is
   the current position, and every snapshot records its source (for example "demo-simulated" or
   "manual").
+- **Catalog and supply:** `catalog_items`, `item_aliases`, `suppliers` and `item_suppliers`
+  (master data, upserted by key), and `open_order_lines` and `stock_counts` (append-only). They
+  are not tied to a sales dataset, so they survive a re-import of sales. Every file that changes
+  them is recorded in `catalog_imports`, and every row points at the import that last wrote it.
 
 **Calibration support versus validation.** A (model, segment, lead time, service level)
 combination is *supported* only if a calibration entry exists for it; anything else is
@@ -34,10 +38,12 @@ from typing import Any
 
 from sqlalchemy import (
     JSON,
+    Boolean,
     Date,
     DateTime,
     Float,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
@@ -258,7 +264,13 @@ class InventorySnapshot(Base):
 
 
 class Recommendation(Base):
-    """A batch-computed order recommendation with its full breakdown."""
+    """A batch-computed order recommendation with its full breakdown.
+
+    The grid planner stores one line per supported (lead time, service level) and the stock
+    snapshot it used. The supply planner stores one line per series at the job's service level,
+    with the supplier's lead time and terms, and the stock count or snapshot and the open-orders
+    snapshot it used (one of `inventory_snapshot_id` and `stock_count_id` is set).
+    """
 
     __tablename__ = "recommendations"
 
@@ -266,7 +278,9 @@ class Recommendation(Base):
     series_id: Mapped[str] = mapped_column(ForeignKey("series.id"), primary_key=True)
     lead_time_days: Mapped[int] = mapped_column(Integer, primary_key=True)
     service_level_bp: Mapped[int] = mapped_column(Integer, primary_key=True)
-    inventory_snapshot_id: Mapped[int] = mapped_column(ForeignKey("inventory_snapshots.id"))
+    inventory_snapshot_id: Mapped[int | None] = mapped_column(
+        ForeignKey("inventory_snapshots.id"), nullable=True
+    )
     calibration_entry_id: Mapped[int] = mapped_column(ForeignKey("calibration_entries.id"))
     review_days: Mapped[int] = mapped_column(Integer)
     case_pack: Mapped[int] = mapped_column(Integer)
@@ -281,6 +295,145 @@ class Recommendation(Base):
     order_quantity: Mapped[float] = mapped_column(Float)
     days_of_cover: Mapped[float | None] = mapped_column(Float, nullable=True)
     breakdown: Mapped[dict[str, Any]] = mapped_column(JSON)
+    # supply planner only (NULL for grid-planner lines)
+    planner: Mapped[str] = mapped_column(String(10), server_default="grid")
+    supplier_id: Mapped[str | None] = mapped_column(
+        ForeignKey("suppliers.supplier_id"), nullable=True
+    )
+    moq: Mapped[float | None] = mapped_column(Float, nullable=True)
+    unit_cost: Mapped[float | None] = mapped_column(Float, nullable=True)
+    order_value: Mapped[float | None] = mapped_column(Float, nullable=True)
+    stock_count_id: Mapped[int | None] = mapped_column(ForeignKey("stock_counts.id"), nullable=True)
+    open_orders_import_id: Mapped[str | None] = mapped_column(
+        ForeignKey("catalog_imports.id"), nullable=True
+    )
+
+
+ITEM_STATUSES = ("active", "discontinued")
+ALIAS_REASONS = ("renamed", "merged", "supplier_code", "other")
+CATALOG_KINDS = (
+    "items",
+    "item-aliases",
+    "suppliers",
+    "supplier-items",
+    "open-orders",
+    "stock-counts",
+)
+
+
+class CatalogImport(Base):
+    """One accepted catalog or supply file, with its validation report (append-only)."""
+
+    __tablename__ = "catalog_imports"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(20))
+    file_name: Mapped[str] = mapped_column(String(120))
+    content_sha256: Mapped[str] = mapped_column(String(64))
+    n_rows: Mapped[int] = mapped_column(Integer)
+    report: Mapped[dict[str, Any]] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class CatalogItem(Base):
+    """An item the shop sells, in its canonical unit (piece, kg or l)."""
+
+    __tablename__ = "catalog_items"
+
+    item_id: Mapped[str] = mapped_column(String(60), primary_key=True)
+    name: Mapped[str] = mapped_column(String(200))
+    unit: Mapped[str] = mapped_column(String(10), server_default="piece")
+    dept_id: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    cat_id: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    status: Mapped[str] = mapped_column(String(20), server_default="active")
+    import_id: Mapped[str] = mapped_column(ForeignKey("catalog_imports.id"))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class ItemAlias(Base):
+    """An old, merged or supplier code that stands for a catalog item (never a chain)."""
+
+    __tablename__ = "item_aliases"
+
+    alias_code: Mapped[str] = mapped_column(String(60), primary_key=True)
+    item_id: Mapped[str] = mapped_column(ForeignKey("catalog_items.item_id"), index=True)
+    reason: Mapped[str] = mapped_column(String(20), server_default="renamed")
+    note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    import_id: Mapped[str] = mapped_column(ForeignKey("catalog_imports.id"))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class Supplier(Base):
+    """A supplier with its default terms."""
+
+    __tablename__ = "suppliers"
+
+    supplier_id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    name: Mapped[str] = mapped_column(String(200))
+    currency: Mapped[str | None] = mapped_column(String(3), nullable=True)
+    min_order_value: Mapped[float | None] = mapped_column(Float, nullable=True)
+    default_lead_time_days: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    order_weekdays: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    import_id: Mapped[str] = mapped_column(ForeignKey("catalog_imports.id"))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class ItemSupplier(Base):
+    """What one supplier offers for one item: pack size, MOQ, cost and lead time.
+
+    Quantities are in the item's catalog unit; cost is per unit, in the supplier's currency.
+    """
+
+    __tablename__ = "item_suppliers"
+
+    item_id: Mapped[str] = mapped_column(ForeignKey("catalog_items.item_id"), primary_key=True)
+    supplier_id: Mapped[str] = mapped_column(ForeignKey("suppliers.supplier_id"), primary_key=True)
+    supplier_sku: Mapped[str | None] = mapped_column(String(60), nullable=True)
+    pack_size: Mapped[float] = mapped_column(Float, server_default="1")
+    moq: Mapped[float] = mapped_column(Float, server_default="0")
+    unit_cost: Mapped[float | None] = mapped_column(Float, nullable=True)
+    lead_time_days: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    preferred: Mapped[bool] = mapped_column(Boolean, server_default="0")
+    import_id: Mapped[str] = mapped_column(ForeignKey("catalog_imports.id"))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class OpenOrderLine(Base):
+    """One line of an open-orders snapshot; the snapshot with the newest `as_of_day` is current."""
+
+    __tablename__ = "open_order_lines"
+    __table_args__ = (
+        UniqueConstraint("import_id", "order_ref", "store_id", "item_id"),
+        Index("ix_open_order_lines_as_of", "as_of_day", "import_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    import_id: Mapped[str] = mapped_column(ForeignKey("catalog_imports.id"))
+    as_of_day: Mapped[date] = mapped_column(Date)
+    order_ref: Mapped[str] = mapped_column(String(60))
+    supplier_id: Mapped[str] = mapped_column(ForeignKey("suppliers.supplier_id"))
+    store_id: Mapped[str] = mapped_column(ForeignKey("stores.id"))
+    item_id: Mapped[str] = mapped_column(ForeignKey("catalog_items.item_id"), index=True)
+    qty_ordered: Mapped[float] = mapped_column(Float)
+    qty_received: Mapped[float] = mapped_column(Float, server_default="0")
+    order_day: Mapped[date | None] = mapped_column(Date, nullable=True)
+    expected_day: Mapped[date | None] = mapped_column(Date, nullable=True)
+
+
+class StockCount(Base):
+    """A dated on-hand count of one item in one store (append-only)."""
+
+    __tablename__ = "stock_counts"
+    __table_args__ = (Index("ix_stock_counts_key", "store_id", "item_id", "counted_on"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    import_id: Mapped[str] = mapped_column(ForeignKey("catalog_imports.id"))
+    store_id: Mapped[str] = mapped_column(ForeignKey("stores.id"))
+    item_id: Mapped[str] = mapped_column(ForeignKey("catalog_items.item_id"))
+    counted_on: Mapped[date] = mapped_column(Date)
+    on_hand: Mapped[float] = mapped_column(Float)
+    note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
 IMMUTABLE: tuple[type[Base], ...] = (
@@ -290,11 +443,14 @@ IMMUTABLE: tuple[type[Base], ...] = (
     CalibrationEntry,
     Recommendation,
     InventorySnapshot,
+    CatalogImport,
+    OpenOrderLine,
+    StockCount,
 )
 
 
 class ImmutableRecordError(RuntimeError):
-    """An attempt to change or delete a run, a run's output or a stock snapshot."""
+    """An attempt to change or delete a run, a run's output, a stock record or an import."""
 
 
 def _refuse(mapper: Mapper[Any], connection: Any, target: Any) -> None:

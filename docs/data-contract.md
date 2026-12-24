@@ -180,8 +180,8 @@ What "no row" means depends on the format:
   the store did sell is an ordinary day. Closing days are never guessed: the preview suggests
   (`suggested_closed_weekdays`) weekdays without rows in at least 90% of their weeks in every
   store, and they apply only when you send them back.
-- **Known limit (closing days):** forecasts still predict sales on closed weekdays; the planner
-  will stop ordering for them in a later step (R1b).
+- **Closing days in forecasts:** forecast runs predict 0 on the declared closing weekdays, so
+  the planners order nothing for them.
 - **Known limit (censoring):** a stockout day also has no lines, so it looks exactly like a
   zero-sales day. Recorded sales are censored demand.
 
@@ -214,11 +214,64 @@ CSV or `.xlsx`, read as above, with:
 
 Every pair must be a series of the dataset. See [api.md](api.md#stock-import).
 
+## Catalog and supply files
+
+Six kinds of file describe what the shop sells and buys. They are read like sales files (CSV or
+`.xlsx`, `column_mapping`, `sheet`, `date_format`), are not tied to a sales dataset, and are
+sent to `POST /api/v1/catalog/{kind}`. Each file is all or nothing: one bad row refuses it,
+with the row numbers. Recommendation runs with the supply planner use them (see
+[inventory.md](inventory.md#supply-planner)); the default grid planner does not.
+
+| Kind | Required | Optional |
+| --- | --- | --- |
+| `items` | `item_id`, `name` | `unit` (piece, kg or l; default piece), `dept_id`, `cat_id`, `status` (active or discontinued) |
+| `item-aliases` | `alias_code`, `item_id` | `reason` (renamed, merged, supplier_code or other; default renamed), `note` |
+| `suppliers` | `supplier_id`, `name` | `currency` (3 letters), `min_order_value` (needs a currency), `default_lead_time_days` (0-365), `order_weekdays` (such as `MON,THU`) |
+| `supplier-items` | `item_id`, `supplier_id` | `supplier_sku`, `pack_size` (> 0, default 1), `moq` (≥ 0, default 0), `unit_cost` (≥ 0), `lead_time_days` (0-365), `preferred` (yes/no) |
+| `open-orders` | `order_ref`, `supplier_id`, `store_id`, `item_id`, `qty_ordered` (> 0) | `qty_received` (≤ ordered, default 0), `order_day`, `expected_day` |
+| `stock-counts` | `store_id`, `item_id`, `on_hand` (≥ 0) | `counted_on` (default: the upload's `as_of_day`, else today), `note` |
+
+Rules:
+
+- **Order of files:** items before anything that names an item; suppliers before supply terms
+  and open orders. Stores come from a sales import. An unknown item, supplier or store refuses
+  the file, so a typo cannot create a phantom record.
+- **Units:** supply quantities (pack sizes, MOQs, orders, counts) are in the item's catalog unit
+  and must be whole for items sold by the piece. Grams and millilitres are refused in the items
+  file: write kg or l. An item's unit must match the unit it already has in imported sales.
+- **Master data** (items, aliases, suppliers, supply terms) is upserted by key: rows the file
+  does not mention are left as they are. The report gives `n_inserted`, `n_updated` and
+  `n_unchanged`.
+- **Aliases** stand for a catalog item in one step: an alias never points at another alias, and
+  an alias code is never also a live item code.
+- **Preferred supplier:** at most one per item, counting terms already stored. To switch, send
+  `preferred=yes` for the new supplier and `preferred=no` for the old one in the same file.
+- **MOQ and pack size:** an MOQ that is not a multiple of the pack size is accepted and listed
+  in the report.
+- **Open orders** are a snapshot: each file is the full list of orders open on its `as_of_day`
+  (a form field). The snapshot with the newest `as_of_day` is current; older ones are kept.
+  `order_day` may not be after `as_of_day`, and `expected_day` may not be before `order_day`.
+- **Stock counts** are appended and never changed. The latest `counted_on` per store and item is
+  current; two counts on the same day in different files: the later upload wins.
+- **Audit:** every accepted file is recorded (kind, file name, SHA-256, report), and every row
+  points at the file that last wrote it.
+
+### Applying aliases to sales
+
+`apply_item_aliases=true` on a sales import rewrites old codes to their catalog item before
+daily totals are built, so a renamed or merged SKU keeps one history. Only the aliases that
+matched a row join the dataset id, so storing unrelated aliases never changes it, and without
+the field the id is unchanged. In a daily file, an old and a new code on the same day are
+refused as duplicates (send one row per item and day).
+
+The existing stock import (`POST /api/v1/imports/stock`) is unchanged and is still what order
+quantities use, until the planner moves to stock counts and open orders.
+
 ## Not supported yet
 
 - incremental (append) imports;
-- product catalogs and suppliers;
-- automatic SKU matching or merging;
+- automatic SKU matching (aliases are declared, never guessed);
+- currency conversion between suppliers;
 - multi-sheet imports;
 - `.xls`;
 - decimal commas.

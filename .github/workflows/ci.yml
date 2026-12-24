@@ -84,6 +84,16 @@ jobs:
             --form-string "column_mapping=$MAPPING" \
             --form-string closed_weekdays=SAT --form-string return_bill_prefix=C \
             "$BASE_URL/api/v1/imports/sales")" 201
+          # The extract's six items, then a hand-written stock count for one of them.
+          expect "catalog items" "$(status -H "X-API-Key: $INVENTRA_API_KEY" \
+            -F "file=@tests/fixtures/online_retail_ii/items.csv;type=text/csv" \
+            --form-string 'column_mapping={"item_id":"StockCode","name":"Description"}' \
+            "$BASE_URL/api/v1/catalog/items")" 201
+          printf 'store_id,item_id,on_hand,counted_on\nUK_ONLINE,20725,35,2011-08-30\n' > count.csv
+          expect "stock count" "$(status -H "X-API-Key: $INVENTRA_API_KEY" \
+            -F "file=@count.csv;type=text/csv" "$BASE_URL/api/v1/catalog/stock-counts")" 201
+          expect "catalog item" "$(status -H "X-API-Key: $INVENTRA_API_KEY" \
+            "$BASE_URL/api/v1/catalog/items/20725")" 200
 
       - name: Check user and build provenance
         run: |

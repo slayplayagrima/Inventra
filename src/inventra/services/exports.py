@@ -1,7 +1,9 @@
 """CSV exports anchored on one recommendation run and its parent runs.
 
 Every export names a recommendation run; the forecast export uses that run's parent forecast
-run, so the two files always describe the same model run. Series without an order quantity
+run, so the two files always describe the same model run. Supply-planner runs also have a
+purchase-order export: one block per supplier and store, with the total against the supplier's
+minimum order value. Series without an order quantity
 (insufficient observed history, no stock position, or a unit sold by weight or volume that
 the uncertainty calibration does not cover) are included as rows with a reason
 instead of being silently left out.
@@ -20,7 +22,14 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from inventra.db import repository
-from inventra.db.models import Forecast, InventorySnapshot, ModelRun, Series
+from inventra.db.models import (
+    Forecast,
+    InventorySnapshot,
+    ModelRun,
+    Recommendation,
+    Series,
+    Supplier,
+)
 
 FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 ORDER_COLUMNS = (
@@ -84,34 +93,124 @@ def _series_keys(session: Session, dataset_id: str) -> dict[str, tuple[str, str]
     return {sid: (store, item) for sid, store, item in session.execute(query)}
 
 
+SUPPLY_COLUMNS = (
+    "supplier_id",
+    "supplier_sku",
+    "pack_size",
+    "moq",
+    "unit_cost",
+    "currency",
+    "order_value",
+    "stock_counted_on",
+    "on_hand_counted",
+    "sold_since_count",
+    "on_order_source",
+    "quantity_steps",
+    "uncertainty",
+)
+ORDER_LIST_COLUMNS = (*ORDER_COLUMNS, *SUPPLY_COLUMNS)
+REASONS = (
+    ("insufficient_history", "insufficient observed history"),
+    ("no_stock_position", "no stock position"),
+    ("unit_not_calibrated", "unit not calibrated"),
+    ("no_supplier_terms", "no supplier terms"),
+    ("no_preferred_supplier", "choose a preferred supplier"),
+    ("no_lead_time", "no lead time for the supplier"),
+    ("lead_time_beyond_calibration", "lead time beyond calibration"),
+)
+PURCHASE_ORDER_COLUMNS = (
+    "row_type",
+    "supplier_id",
+    "supplier_name",
+    "store_id",
+    "item_id",
+    "supplier_sku",
+    "order_quantity",
+    "pack_size",
+    "packs",
+    "unit_cost",
+    "currency",
+    "order_value",
+    "min_order_value",
+    "shortfall",
+    "note",
+)
+
+
+def is_supply_run(run: ModelRun) -> bool:
+    """Whether a recommendation run came from the supply planner."""
+    return run.config.get("planner") == "supply"
+
+
+def _steps(breakdown: dict[str, Any]) -> str:
+    steps = breakdown.get("quantity_steps")
+    if not steps:
+        return ""
+    return (
+        f"raw {steps['raw']:.4g} -> MOQ {steps['after_moq']:.4g} -> "
+        f"{steps['packs']} packs = {steps['order_quantity']:g}"
+    )
+
+
 def order_list_csv(
-    session: Session, run_id: str, lead_time_days: int, service_level_bp: int
+    session: Session, run_id: str, lead_time_days: int | None, service_level_bp: int
 ) -> str:
-    """Order list for one supported (lead time, service level) of a recommendation run."""
+    """Order list of a recommendation run, with a reason row for every series left out.
+
+    Grid runs: one supported (lead time, service level). Supply runs: their one service level
+    (each line has its own supplier lead time, so `lead_time_days` is not used).
+    """
     run = recommendation_run(session, run_id)
+    supply = is_supply_run(run)
     every = repository.recommendations(session, run_id)
-    settings = {(r.lead_time_days, r.service_level_bp) for r in every}
-    if settings and (lead_time_days, service_level_bp) not in settings:
+    lead = None if supply else (7 if lead_time_days is None else lead_time_days)
+    settings = {(None if supply else r.lead_time_days, r.service_level_bp) for r in every}
+    if settings and (lead, service_level_bp) not in settings:
+        if supply:
+            levels = sorted(f"{bp / 10_000:.2f}" for _, bp in settings)
+            raise ExportError(f"unsupported service level; this run has {', '.join(levels)}")
         supported = sorted(f"L={lt}, service_level={bp / 10_000:.2f}" for lt, bp in settings)
         raise ExportError(f"unsupported setting; supported: {'; '.join(supported)}")
     recs = [
         r
         for r in every
-        if r.lead_time_days == lead_time_days and r.service_level_bp == service_level_bp
+        if (supply or r.lead_time_days == lead) and r.service_level_bp == service_level_bp
     ]
     keys = _series_keys(session, run.dataset_id)
+    snapshot_ids = {r.inventory_snapshot_id for r in recs if r.inventory_snapshot_id is not None}
     snapshots = {
         s.id: s
         for s in session.scalars(
-            select(InventorySnapshot).where(
-                InventorySnapshot.id.in_({r.inventory_snapshot_id for r in recs})
-            )
+            select(InventorySnapshot).where(InventorySnapshot.id.in_(snapshot_ids))
         )
     }
     rows: list[list[Any]] = []
     for r in sorted(recs, key=lambda rec: keys.get(rec.series_id, ("", ""))):
-        snap = snapshots[r.inventory_snapshot_id]
+        b = r.breakdown
         store, item = keys.get(r.series_id, ("", ""))
+        if r.planner == "supply":
+            on_hand, on_order, source = b["on_hand"], b["on_order"], b["stock_source"]
+            extra: list[Any] = [
+                r.supplier_id,
+                b.get("supplier_sku"),
+                b.get("pack_size"),
+                r.moq,
+                r.unit_cost,
+                b.get("currency"),
+                r.order_value,
+                b.get("stock_counted_on"),
+                b.get("on_hand_counted"),
+                b.get("sold_since_count"),
+                b.get("on_order_source"),
+                _steps(b),
+                b.get("uncertainty"),
+            ]
+        else:
+            snap = snapshots[r.inventory_snapshot_id] if r.inventory_snapshot_id else None
+            on_hand = None if snap is None else snap.on_hand
+            on_order = None if snap is None else snap.on_order
+            source = None if snap is None else snap.source
+            extra = [None, None, r.case_pack] + [None] * (len(SUPPLY_COLUMNS) - 3)
         rows.append(
             [
                 store,
@@ -122,9 +221,9 @@ def order_list_csv(
                 r.lead_time_days,
                 r.review_days,
                 r.service_level_bp / 10_000,
-                snap.on_hand,
-                snap.on_order,
-                snap.source,
+                on_hand,
+                on_order,
+                source,
                 round(r.expected_demand_protection_window, 4),
                 round(r.safety_stock, 4),
                 round(r.order_up_to_level, 4),
@@ -132,20 +231,85 @@ def order_list_csv(
                 r.order_quantity,
                 None if r.days_of_cover is None else round(r.days_of_cover, 2),
                 r.calibration_status,
-                r.breakdown.get("calibration_status_on_benchmark", r.calibration_status),
-                " | ".join(r.breakdown.get("warnings", [])),
+                b.get("calibration_status_on_benchmark", r.calibration_status),
+                " | ".join(b.get("warnings", [])),
+                *extra,
             ]
         )
-    reasons = (
-        ("insufficient_history", "insufficient observed history"),
-        ("no_stock_position", "no stock position"),
-        ("unit_not_calibrated", "unit not calibrated"),
-    )
-    for key, reason in reasons:
+    for key, reason in REASONS:
         for series_id in run.metrics.get(key, {}).get("series", []):
             store, item = keys.get(series_id, ("", ""))
-            rows.append([store, item, series_id, reason] + [None] * (len(ORDER_COLUMNS) - 4))
-    return to_csv(ORDER_COLUMNS, rows)
+            rows.append([store, item, series_id, reason] + [None] * (len(ORDER_LIST_COLUMNS) - 4))
+    return to_csv(ORDER_LIST_COLUMNS, rows)
+
+
+def purchase_orders_csv(session: Session, run_id: str) -> str:
+    """One block per supplier and store: the lines to order, then the total against the
+    supplier's minimum order value (quantities are never topped up)."""
+    run = recommendation_run(session, run_id)
+    if not is_supply_run(run):
+        raise ExportError("purchase orders need a supply-planner run (planner='supply')")
+    keys = _series_keys(session, run.dataset_id)
+    names = {
+        sid: name for sid, name in session.execute(select(Supplier.supplier_id, Supplier.name))
+    }
+    lines: dict[tuple[str, str], list[Recommendation]] = {}
+    for r in repository.recommendations(session, run_id):
+        if r.order_quantity > 0 and r.supplier_id is not None:
+            store = keys.get(r.series_id, ("", ""))[0]
+            lines.setdefault((r.supplier_id, store), []).append(r)
+    totals = {(o["supplier_id"], o["store_id"]): o for o in run.metrics.get("supplier_orders", [])}
+    rows: list[list[Any]] = []
+    for (supplier_id, store), members in sorted(lines.items()):
+        name = names.get(supplier_id)
+        currency = members[0].breakdown.get("currency")
+        for r in sorted(members, key=lambda rec: keys.get(rec.series_id, ("", ""))[1]):
+            b = r.breakdown
+            rows.append(
+                [
+                    "line",
+                    supplier_id,
+                    name,
+                    store,
+                    keys.get(r.series_id, ("", ""))[1],
+                    b.get("supplier_sku"),
+                    r.order_quantity,
+                    b.get("pack_size"),
+                    b.get("quantity_steps", {}).get("packs"),
+                    r.unit_cost,
+                    currency,
+                    r.order_value,
+                    None,
+                    None,
+                    " | ".join(w for w in b.get("warnings", []) if "borrowed" in w),
+                ]
+            )
+        total = totals.get((supplier_id, store), {})
+        notes = []
+        if total.get("shortfall"):
+            notes.append("below the minimum order value; quantities were not topped up")
+        if total.get("lines_without_cost"):
+            notes.append(f"{total['lines_without_cost']} lines without a unit cost")
+        rows.append(
+            [
+                "total",
+                supplier_id,
+                name,
+                store,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                currency,
+                total.get("total_value"),
+                total.get("min_order_value"),
+                total.get("shortfall"),
+                " | ".join(notes),
+            ]
+        )
+    return to_csv(PURCHASE_ORDER_COLUMNS, rows)
 
 
 def forecast_csv(session: Session, run_id: str) -> str:

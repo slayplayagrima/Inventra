@@ -2,6 +2,8 @@
 
 `lines.csv` is a small extract of real bill lines from a UK online retailer, used by the API
 tests and the CI container smoke test for imports, forecasts, recommendations and exports.
+`items.csv` lists its six products once each, with `StockCode` and `Description` as they
+appear in those lines (each product has one description there), for the catalog tests.
 
 ## Source and licence
 
@@ -40,7 +42,7 @@ uv run python scripts/make_retail_fixture.py data/raw/online_retail_ii/online_re
 ```
 
 This rebuilds the extract from the downloaded workbook and compares it byte for byte with
-`lines.csv` (without `--check` it rewrites the file).
+`lines.csv` and `items.csv` (without `--check` it rewrites both files).
 
 ## What the data shows
 

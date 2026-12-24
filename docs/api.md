@@ -28,15 +28,27 @@ INVENTRA_API_KEY=<a long random string> uv run inventra-api
    - `date_format`;
    - `timezone`;
    - `closed_weekdays` (for example `SAT`);
-   - `return_bill_prefix` (bill lines only, for example `C`).
+   - `return_bill_prefix` (bill lines only, for example `C`);
+   - `apply_item_aliases` (`true` to rewrite old item codes with the stored SKU aliases).
 2. `POST /api/v1/imports/stock`: stock counts for that dataset.
 3. `POST /api/v1/imports/calibration`: a calibration export from the Step 6 study.
 4. `POST /api/v1/jobs/forecast` with `{"dataset_id": …}`, then poll `GET /api/v1/jobs/{id}`.
+   Optional fields:
+   - `planner`: `grid` (default) gives one line per series for every calibrated lead time and
+     service level, with `case_pack`. `supply` gives one line per series from its supplier's
+     terms, stock counts and open orders (see [Supply planner](#supply-planner));
+   - `service_level` (supply planner only, default 0.95): must be a level of the calibration
+     run, otherwise the job fails and names the available levels;
+   - `case_pack` (grid planner only), `seed_demo_stock`.
 5. Download the results:
    - `GET /api/v1/exports/{recommendation_run_id}/orders.csv?lead_time_days=7&service_level=0.95`
+     (supply runs: `service_level` only, since each line has its supplier's lead time)
    - `GET /api/v1/exports/{recommendation_run_id}/forecasts.csv`
+   - `GET /api/v1/exports/{recommendation_run_id}/purchase-orders.csv` (supply runs only)
 
 Provenance: `GET /api/v1/datasets[/{id}]` (with the gap report) and `GET /api/v1/runs[/{id}]`.
+
+Catalog and supply data: see [Catalog](#catalog). The supply planner uses it.
 
 ## Sales import format
 
@@ -54,8 +66,8 @@ The full contract is in [data-contract.md](data-contract.md). In short:
   `return_bill_prefix`, negative lines on other bills are stock adjustments: counted in the
   report, left out of both demand and returns.
 - **Weekly closing days:** `closed_weekdays` marks store-wide empty days on those weekdays as
-  `closed` (missing, masked, and outside the closure allowance and the missing share). Known
-  limit: forecasts still predict sales on those weekdays until the planner step (R1b).
+  `closed` (missing, masked, and outside the closure allowance and the missing share). Forecast
+  runs predict 0 on those weekdays.
 - **Units:** an optional `unit` per item (piece, kg, g, l, ml; g and ml are converted). Pieces
   must be whole numbers. kg and l items get forecasts but no order recommendation.
 - **Dates:** `YYYY-MM-DD` unless `date_format` says otherwise. Ambiguous dates such as
@@ -156,6 +168,51 @@ Stock precedence:
 Demo stock is written only when a job asks for it (`seed_demo_stock: true`), and never for a
 series that already has a real count.
 
+## Catalog
+
+Items, SKU aliases, suppliers, supply terms (pack size, MOQ, cost, lead time), open orders and
+dated stock counts. The file contents and rules are in
+[data-contract.md](data-contract.md#catalog-and-supply-files). Jobs with `planner: "supply"`
+use them (see [Supply planner](#supply-planner)); the default grid planner does not.
+
+| Endpoint | What it does |
+| --- | --- |
+| `POST /api/v1/catalog/{kind}` | validate and store one file; `kind` is `items`, `item-aliases`, `suppliers`, `supplier-items`, `open-orders` or `stock-counts`. Form fields: `file`, `column_mapping`, `sheet`, `date_format`, `as_of_day` (the open-orders snapshot day, or the count day for undated counts; default today, UTC). Returns 201 with the import id and report, or 422 with the reason and row numbers. |
+| `POST /api/v1/catalog/{kind}/preview` | check the first 20 rows against what is stored, with a suggested mapping; saves nothing |
+| `GET /api/v1/catalog/items` | items in id order (`limit`, `offset`) |
+| `GET /api/v1/catalog/items/{item_id}` | the item with its aliases, supply terms (preferred first, with the effective lead time), the current open-order lines and the latest count per store |
+| `GET /api/v1/catalog/suppliers` | suppliers in id order |
+| `GET /api/v1/catalog/imports` | accepted catalog files, newest first, with their reports |
+
+## Supply planner
+
+A job with `"planner": "supply"` plans each series from its catalog data. The rules are in
+[inventory.md](inventory.md#supply-planner). In short:
+
+- **Item:** the sales item code, mapped through the SKU aliases.
+- **Supplier:** the preferred one, or the only one. Otherwise the series is listed with
+  `status` "choose a preferred supplier" (several suppliers, none preferred) or "no supplier
+  terms".
+- **Lead time and review period:** the item's lead time for that supplier (else the supplier's
+  default), and the longest gap between the supplier's order days (7 without order days).
+- **Uncertainty:** taken from the calibration entry with the same window W = L + R. When W was
+  not calibrated, the error of the next longer calibrated window is used **in units**, and the
+  line says "uncertainty borrowed from W=…, not validated". A window longer than every calibrated
+  one gets `status` "lead time beyond calibration".
+- **Stock:** the newest real count (stock count or stock import), rolled forward by recorded
+  sales when it is older than the last sales day. On order is the outstanding quantity on the
+  current open-orders snapshot.
+- **Quantity:** raw, then the MOQ, then whole packs.
+- **Minimum order value:** checked per supplier and store, and reported without changing any
+  quantity.
+
+`orders.csv` from a supply run adds `supplier_id`, `supplier_sku`, `pack_size`, `moq`,
+`unit_cost`, `currency`, `order_value`, `stock_counted_on`, `on_hand_counted`,
+`sold_since_count`, `on_order_source`, `quantity_steps` and `uncertainty` (empty for grid runs,
+except `pack_size`, which is the job's case pack). `purchase-orders.csv` has one block per supplier
+and store: a `line` row per item to order, then a `total` row with the order value, the
+supplier's minimum and the shortfall. Quantities are never topped up to reach the minimum.
+
 ## Calibration status on imported data
 
 Lead-time uncertainty was calibrated and validated on the M5 benchmark sample. For any other
@@ -165,8 +222,10 @@ dataset, every recommendation is labelled:
 - warning: "uncertainty calibrated on the M5 benchmark sample, not validated on this dataset"
 
 The benchmark status (`validated` / `not_validated` / `not_checked`) is kept as
-`calibration_status_on_benchmark`. Only the supported settings exist: L ∈ {2, 7}, R = 7 and
-α ∈ {0.80, 0.90, 0.95, 0.98}. Other settings return 404 with the supported list.
+`calibration_status_on_benchmark`, per segment and service level, on every line (supply lines
+included, also when the uncertainty is borrowed). Grid runs only have the supported settings:
+L ∈ {2, 7}, R = 7 and α ∈ {0.80, 0.90, 0.95, 0.98}. Other settings return 404 with the
+supported list.
 
 M5 imported through the API is a new dataset id, so it is also labelled `transferred`, even
 though it is the same sample. That is conservative, and linking an import to its benchmark
@@ -181,7 +240,8 @@ Exports are anchored on one recommendation run:
   `-Forecast-Run`, `-Calibration-Run`, `-Dataset` and `-Code-Version`.
 - **Skipped series:** the order list includes every series of the run. Series
   without an order quantity appear with `status` "insufficient observed history" or "no stock
-  position" and empty numbers.
+  position" (supply runs also: "no supplier terms", "choose a preferred supplier", "no lead time
+  for the supplier", "lead time beyond calibration") and empty numbers.
 - **kg and l items:** they are listed with `status` "unit not calibrated" and no quantity. The
   run's metrics also list them under `unit_not_calibrated`.
 - **Formula injection:** any text cell starting with `=`, `+`, `-`, `@`, tab or carriage return

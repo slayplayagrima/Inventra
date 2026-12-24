@@ -18,6 +18,24 @@ LINES_DAY_FIELDS = ("date", "timestamp")
 LINES_OPTIONAL = ("sell_price", "dept_id", "cat_id", "state_id", "unit", "is_return", "bill_id")
 STOCK_REQUIRED = ("store_id", "item_id", "on_hand")
 STOCK_OPTIONAL = ("on_order", "as_of_day")
+# Catalog and supply files: kind -> (required fields, optional fields)
+CATALOG_FIELDS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+    "items": (("item_id", "name"), ("unit", "dept_id", "cat_id", "status")),
+    "item-aliases": (("alias_code", "item_id"), ("reason", "note")),
+    "suppliers": (
+        ("supplier_id", "name"),
+        ("currency", "min_order_value", "default_lead_time_days", "order_weekdays"),
+    ),
+    "supplier-items": (
+        ("item_id", "supplier_id"),
+        ("supplier_sku", "pack_size", "moq", "unit_cost", "lead_time_days", "preferred"),
+    ),
+    "open-orders": (
+        ("order_ref", "supplier_id", "store_id", "item_id", "qty_ordered"),
+        ("qty_received", "order_day", "expected_day"),
+    ),
+    "stock-counts": (("store_id", "item_id", "on_hand"), ("counted_on", "note")),
+}
 
 ALIASES: dict[str, tuple[str, ...]] = {
     "date": (
@@ -111,6 +129,28 @@ ALIASES: dict[str, tuple[str, ...]] = {
     "on_hand": ("on_hand", "stock", "closing_stock", "qty_on_hand", "stock_qty"),
     "on_order": ("on_order", "open_order_qty", "ordered_qty"),
     "as_of_day": ("as_of_day", "stock_date", "count_date"),
+    "name": ("name", "item_name", "product_name", "description", "supplier_name", "vendor_name"),
+    "status": ("status", "item_status", "active"),
+    "alias_code": ("alias_code", "alias", "old_code", "old_sku", "old_item_id", "legacy_code"),
+    "reason": ("reason", "alias_reason"),
+    "note": ("note", "notes", "remark", "remarks", "comment"),
+    "supplier_id": ("supplier_id", "supplier_code", "supplier", "vendor_id", "vendor_code"),
+    "currency": ("currency", "ccy"),
+    "min_order_value": ("min_order_value", "minimum_order_value", "mov", "min_order_amount"),
+    "default_lead_time_days": ("default_lead_time_days", "lead_time_days", "lead_time"),
+    "order_weekdays": ("order_weekdays", "order_days", "delivery_days"),
+    "supplier_sku": ("supplier_sku", "vendor_sku", "supplier_item_code", "vendor_item_code"),
+    "pack_size": ("pack_size", "case_pack", "case_size", "pack_qty", "units_per_case"),
+    "moq": ("moq", "min_order_qty", "minimum_order_quantity"),
+    "unit_cost": ("unit_cost", "cost", "cost_price", "purchase_price", "buy_price"),
+    "lead_time_days": ("lead_time_days", "lead_time"),
+    "preferred": ("preferred", "is_preferred", "primary", "default_supplier"),
+    "order_ref": ("order_ref", "po_number", "po_no", "po", "order_no", "order_number"),
+    "qty_ordered": ("qty_ordered", "ordered_qty", "order_qty", "quantity", "qty"),
+    "qty_received": ("qty_received", "received_qty", "received"),
+    "order_day": ("order_day", "order_date", "po_date"),
+    "expected_day": ("expected_day", "expected_date", "delivery_date", "eta", "due_date"),
+    "counted_on": ("counted_on", "count_date", "stock_date", "as_of_day"),
 }
 
 

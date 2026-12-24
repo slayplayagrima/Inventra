@@ -1,0 +1,8 @@
+item_id,supplier_id,supplier_sku,pack_size,moq,unit_cost,lead_time_days,preferred
+20725,SUP_A,A-20725,10,20,0.85,,yes
+20725,SUP_B,B-LB-RED,12,0,0.80,7,no
+21212,SUP_A,A-21212,24,24,0.30,,yes
+22386,SUP_A,A-22386,10,25,0.95,,yes
+22993,SUP_B,,6,6,1.20,,yes
+82482,SUP_B,B-FRAME,12,12,1.10,,yes
+72760B,SUP_A,A-72760B,1,,4.50,,yes

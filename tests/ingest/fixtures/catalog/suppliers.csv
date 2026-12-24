@@ -1,0 +1,3 @@
+supplier_id,name,currency,min_order_value,default_lead_time_days,order_weekdays
+SUP_A,Test supplier A,GBP,150,5,"mon, thu"
+SUP_B,Test supplier B,GBP,,10,
