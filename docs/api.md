@@ -18,14 +18,17 @@ INVENTRA_API_KEY=<a long random string> uv run inventra-api
 ## Workflow
 
 1. Optional: `POST /api/v1/imports/sales/preview` with the file. It returns a suggested column
-   mapping, the date formats that fit, 20 parsed rows and any errors, and saves nothing.
+   mapping, the date formats that fit, suggested weekly closing days and return-bill prefix
+   (read from the whole file), 20 parsed rows and any errors, and saves nothing.
 1. `POST /api/v1/imports/sales`: a sales file (CSV or `.xlsx`, daily rows or bill lines) plus
    the required `missing_day_policy`. Optional form fields:
    - `format` (`daily` or `lines`);
    - `column_mapping`;
    - `sheet`;
    - `date_format`;
-   - `timezone`.
+   - `timezone`;
+   - `closed_weekdays` (for example `SAT`);
+   - `return_bill_prefix` (bill lines only, for example `C`).
 2. `POST /api/v1/imports/stock`: stock counts for that dataset.
 3. `POST /api/v1/imports/calibration`: a calibration export from the Step 6 study.
 4. `POST /api/v1/jobs/forecast` with `{"dataset_id": …}`, then poll `GET /api/v1/jobs/{id}`.
@@ -47,7 +50,12 @@ The full contract is in [data-contract.md](data-contract.md). In short:
   - `lines`: one row per bill line (`date` or `timestamp`, `store_id`, `item_id`, `units`),
     summed into daily totals.
 - **Demand is gross units sold.** Returns (negative line quantities, an `is_return` flag, or a
-  daily `returns_units` column) are stored separately and never subtracted.
+  daily `returns_units` column) are stored separately and never subtracted. With
+  `return_bill_prefix`, negative lines on other bills are stock adjustments: counted in the
+  report, left out of both demand and returns.
+- **Weekly closing days:** `closed_weekdays` marks store-wide empty days on those weekdays as
+  `closed` (missing, masked, and outside the closure allowance and the missing share). Known
+  limit: forecasts still predict sales on those weekdays until the planner step (R1b).
 - **Units:** an optional `unit` per item (piece, kg, g, l, ml; g and ml are converted). Pieces
   must be whole numbers. kg and l items get forecasts but no order recommendation.
 - **Dates:** `YYYY-MM-DD` unless `date_format` says otherwise. Ambiguous dates such as
@@ -70,6 +78,7 @@ has no default. Every absent day of every store × item pair in the file is clas
 | --- | --- | --- | --- |
 | `prelaunch` | before the pair's first row | missing, masked | missing, masked |
 | `store_gap` | after the store's first row, no row for **any** item of that store | missing, masked | missing, masked |
+| `closed` | a `store_gap` day on a declared `closed_weekdays` weekday; outside the closure allowance and the missing share | missing, masked | missing, masked |
 | `item_gap` | between two rows of the pair, store open | stored as 0, status `zero_filled` | missing, masked |
 | `trailing_gap` | after the pair's last row, store open | stored as 0, status `zero_filled` | missing, masked |
 
@@ -87,15 +96,15 @@ has no default. Every absent day of every store × item pair in the file is clas
 
 | Setting (environment variable) | Default | Effect |
 | --- | --- | --- |
-| `INVENTRA_CLOSURE_DAY_ALLOWANCE` | 7 | more `store_gap` days than this in any store rejects the import |
+| `INVENTRA_CLOSURE_DAY_ALLOWANCE` | 7 | more `store_gap` days than this in any store rejects the import; declared `closed` weekdays do not count |
 | `INVENTRA_MAX_MISSING_SHARE` | 0.20 | overall missing share above this rejects the import; a single series above it is excluded and listed as "too sparse" |
 | `INVENTRA_MIN_OBSERVED_DAYS` | 56 | series with fewer observed days after their first sale get no order quantity ("insufficient observed history") |
 | `INVENTRA_MAX_PANEL_ROWS` | 3,000,000 | pairs × days of the densified panel; above it the import is rejected with the computed size |
 | `INVENTRA_MAX_IMPORT_ROWS` | 1,000,000 | data rows per file |
 | `INVENTRA_MAX_UPLOAD_MB` | 50 | request body size (plus 64 KiB multipart overhead) |
 
-- **Missing share:** missing days over post-launch days. Under the `zero` policy only store gaps
-  count.
+- **Missing share:** missing days over post-launch days, leaving out `closed` days. Under the
+  `zero` policy only store gaps count.
 - **Gap report:** each import stores one on the dataset, with:
   - day-status counts;
   - per-store gap days;
@@ -106,7 +115,9 @@ has no default. Every absent day of every store × item pair in the file is clas
     `timezone`);
   - items per unit;
   - returns;
-  - for bill lines, line, return-line and bill counts and the day-assignment rule.
+  - for bill lines, line, return-line and bill counts and the day-assignment rule, plus the
+    adjustment counts when `return_bill_prefix` is given;
+  - the declared `closed_weekdays` and per-store closed-day counts, when given.
 - **Models:** Kalman LL+S7 skips missing days in its likelihood. LightGBM is refused for any
   dataset with missing days, because its lag features assume a contiguous history.
 
@@ -118,7 +129,8 @@ The dataset id is a SHA-256 over:
 - the column mapping;
 - the missing-day policy;
 - the closure allowance;
-- the maximum missing share.
+- the maximum missing share;
+- `closed_weekdays` and `return_bill_prefix`, only when given (so earlier ids are unchanged).
 
 Re-importing the same file under the same rules returns the same id (`"created": false`).
 Changing any rule gives a new dataset. Series ids are scoped to the dataset:

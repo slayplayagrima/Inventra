@@ -35,7 +35,8 @@ Each field is read from:
 - or else a column with the field's own name.
 
 Nothing else is matched automatically. The preview suggests a mapping from common export header
-names (for example `Qty`, `Item Code`, `Bill Date`, `Branch`, `UOM`), and you confirm it by
+names (for example `Qty`, `Item Code`, `Bill Date`, `Branch`, `UOM`, and the common invoice
+export headers `StockCode`, `InvoiceDate` and `Invoice`/`InvoiceNo`), and you confirm it by
 sending it back with the import.
 
 ## Sales: two formats
@@ -64,11 +65,11 @@ A repeated (store, item, date) row is refused.
 | --- | --- | --- |
 | `date` **or** `timestamp` | one of them | `date` is the store's day; a `timestamp` is assigned to the store's day as described in [Timezones](#timezones). If both columns exist and neither is mapped, `date` is used. |
 | `store_id`, `item_id` | yes | as above |
-| `units` | yes | the line quantity; a negative quantity is a return |
+| `units` | yes | the line quantity; a negative quantity is a return, or a stock adjustment when `return_bill_prefix` is given (see [Stock adjustments](#stock-adjustments)) |
 | `is_return` | no | `yes`/`no`, `true`/`false`, `1`/`0`, `return`/`sale`, or empty |
 | `unit` | no | see [Units](#units) |
 | `sell_price` | no | the line's unit price |
-| `bill_id` | no | only counted in the report |
+| `bill_id` | no | counted in the report; needed for `return_bill_prefix` |
 | `dept_id`, `cat_id`, `state_id` | no | as above |
 
 Lines are summed per store, item and day:
@@ -89,6 +90,23 @@ forecast. They are stored separately (`daily_sales.returns_units`) and reported:
 - the number of return lines in `lines.n_return_lines`.
 
 A day on which an item was only returned still counts as an observed day with 0 units sold.
+
+## Stock adjustments
+
+Some exports also put stock corrections (damage, write-offs, recounts) on ordinary bills as
+negative lines. They are not returns: no customer brought anything back. For bill lines with a
+`bill_id`, the optional `return_bill_prefix` form field (for example `C` when cancellations are
+bills `C536379`, …) separates them:
+
+- a negative line is a **return** only if its bill starts with the prefix, or its `is_return`
+  flag is set;
+- any other negative line is a **stock adjustment**: it is neither demand nor a return, and it
+  is dropped after counting (`lines.n_adjustment_lines` and `lines.adjustment_units` in the gap
+  report). A day with only adjustments has no row for that item.
+
+Without `return_bill_prefix`, every negative line is a return, as before. The preview suggests a
+prefix (`suggested_return_bill_prefix`) when every bill made only of negative lines starts with
+the same letters; it is applied only when you send it back.
 
 ## Units
 
@@ -155,6 +173,15 @@ What "no row" means depends on the format:
 - **A day with no bills at all** in a store is a **store gap**, stored as missing (closed or not
   delivered), never as zero. More than `INVENTRA_CLOSURE_DAY_ALLOWANCE` (7) such days rejects
   the import.
+- **Weekly closing days:** a shop that never trades on some weekdays declares them with the
+  optional `closed_weekdays` field (`SAT`, `SAT,SUN`, or full names). A store-wide day without
+  rows on a declared weekday is `closed`: stored as missing and masked like a store gap, but
+  not counted towards the closure allowance or the missing share. A declared weekday on which
+  the store did sell is an ordinary day. Closing days are never guessed: the preview suggests
+  (`suggested_closed_weekdays`) weekdays without rows in at least 90% of their weeks in every
+  store, and they apply only when you send them back.
+- **Known limit (closing days):** forecasts still predict sales on closed weekdays; the planner
+  will stop ordering for them in a later step (R1b).
 - **Known limit (censoring):** a stockout day also has no lines, so it looks exactly like a
   zero-sales day. Recorded sales are censored demand.
 
@@ -165,7 +192,8 @@ The dataset id is a SHA-256 over:
 - the normalised daily content: rows sorted, dates and numbers in canonical form, and returns
   and units added only when any are present;
 - the column mapping;
-- the policy and the thresholds.
+- the policy and the thresholds;
+- `closed_weekdays` and `return_bill_prefix`, only when given.
 
 So:
 
@@ -173,7 +201,8 @@ So:
   same dataset.
 - **Line order:** reordering lines does not change the id.
 - **Existing ids:** whole-unit files without returns get exactly the id they had before
-  fractional units and returns were added.
+  fractional units and returns were added, and files imported without `closed_weekdays` or
+  `return_bill_prefix` keep the id they had before those fields existed.
 
 ## Stock files
 
