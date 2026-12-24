@@ -1,5 +1,10 @@
-"""Tests for daily sales imports: every gap class under both policies, and limits."""
+"""Tests for daily sales imports: every gap class under both policies, and limits.
 
+The base file is the hand-written fixture `daily_2stores_20days.csv` (2 stores x 3 items x 20
+days, every day recorded); each test removes rows from it to create one kind of gap.
+"""
+
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -12,28 +17,14 @@ from inventra.ingest import (
     import_sales,
 )
 
+FIXTURE = Path(__file__).parent / "fixtures" / "daily_2stores_20days.csv"
 START = pd.Timestamp("2024-01-01")
-DAYS = 100
+DAYS = 20
 
 
-def sales_rows(
-    stores: tuple[str, ...] = ("S1", "S2"), items: tuple[str, ...] = ("A", "B", "C")
-) -> pd.DataFrame:
-    """Complete daily rows for every store x item pair, with deterministic units."""
-    rng = np.random.default_rng(0)
-    rows = [
-        {
-            "date": (START + pd.Timedelta(days=d)).strftime("%Y-%m-%d"),
-            "store_id": store,
-            "item_id": item,
-            "units": int(rng.poisson(3)),
-            "sell_price": 2.5,
-        }
-        for store in stores
-        for item in items
-        for d in range(DAYS)
-    ]
-    return pd.DataFrame(rows)
+def sales_rows() -> pd.DataFrame:
+    """The fixture's complete daily rows (every store x item pair on every day)."""
+    return pd.read_csv(FIXTURE, dtype={"store_id": str, "item_id": str})
 
 
 def drop(frame: pd.DataFrame, store: str | None, item: str | None, days: range) -> pd.DataFrame:
@@ -77,10 +68,10 @@ def test_complete_data_is_all_observed_and_dense() -> None:
     ("policy", "status", "expected"), [("zero", "zero_filled", 0.0), ("missing", "item_gap", None)]
 )
 def test_item_gaps_follow_the_policy(policy: str, status: str, expected: float | None) -> None:
-    frame = drop(sales_rows(), "S1", "A", range(40, 45))
+    frame = drop(sales_rows(), "S1", "A", range(8, 11))
     result = import_sales(csv(frame), missing_day_policy=policy)  # type: ignore[arg-type]
-    gap = statuses(result, "S1:A").iloc[40:45]
-    values = sales(result, "S1:A")[40:45]
+    gap = statuses(result, "S1:A").iloc[8:11]
+    values = sales(result, "S1:A")[8:11]
     assert set(gap) == {status}
     if expected is None:
         assert np.isnan(values).all()
@@ -92,33 +83,33 @@ def test_item_gaps_follow_the_policy(policy: str, status: str, expected: float |
     ("policy", "status"), [("zero", "zero_filled"), ("missing", "trailing_gap")]
 )
 def test_trailing_gaps_follow_the_policy(policy: str, status: str) -> None:
-    frame = drop(sales_rows(), "S1", "B", range(95, DAYS))
+    frame = drop(sales_rows(), "S1", "B", range(17, DAYS))
     result = import_sales(csv(frame), missing_day_policy=policy)  # type: ignore[arg-type]
-    assert set(statuses(result, "S1:B").iloc[95:]) == {status}
+    assert set(statuses(result, "S1:B").iloc[17:]) == {status}
 
 
 @pytest.mark.parametrize("policy", ["zero", "missing"])
 def test_prelaunch_days_are_missing_and_not_counted_as_gaps(policy: str) -> None:
-    frame = drop(sales_rows(), "S2", "C", range(30))
+    frame = drop(sales_rows(), "S2", "C", range(5))
     result = import_sales(csv(frame), missing_day_policy=policy)  # type: ignore[arg-type]
-    assert set(statuses(result, "S2:C").iloc[:30]) == {"prelaunch"}
-    assert np.isnan(sales(result, "S2:C")[:30]).all()
+    assert set(statuses(result, "S2:C").iloc[:5]) == {"prelaunch"}
+    assert np.isnan(sales(result, "S2:C")[:5]).all()
     assert result.gap_report["missing_share"] == 0
 
 
 @pytest.mark.parametrize("policy", ["zero", "missing"])
 def test_store_gaps_are_always_missing(policy: str) -> None:
-    frame = drop(sales_rows(), "S1", None, range(50, 53))
+    frame = drop(sales_rows(), "S1", None, range(10, 13))
     result = import_sales(csv(frame), missing_day_policy=policy)  # type: ignore[arg-type]
     for item in ("A", "B", "C"):
-        assert set(statuses(result, f"S1:{item}").iloc[50:53]) == {"store_gap"}
-        assert np.isnan(sales(result, f"S1:{item}")[50:53]).all()
+        assert set(statuses(result, f"S1:{item}").iloc[10:13]) == {"store_gap"}
+        assert np.isnan(sales(result, f"S1:{item}")[10:13]).all()
     assert result.gap_report["stores"]["S1"]["store_gap_days"] == 3
     assert set(statuses(result, "S2:A")) == {"observed"}
 
 
 def test_store_gaps_beyond_the_allowance_reject_the_import() -> None:
-    frame = drop(sales_rows(), "S1", None, range(50, 58))
+    frame = drop(sales_rows(), "S1", None, range(5, 13))
     with pytest.raises(ImportRejectedError, match="closure allowance") as info:
         import_sales(csv(frame), missing_day_policy="zero")
     assert info.value.details["stores"] == {"S1": 8}
@@ -127,9 +118,9 @@ def test_store_gaps_beyond_the_allowance_reject_the_import() -> None:
 
 
 def test_a_store_that_stops_reporting_is_a_store_gap_not_zero_sales() -> None:
-    frame = drop(sales_rows(), "S2", None, range(96, DAYS))
+    frame = drop(sales_rows(), "S2", None, range(17, DAYS))
     result = import_sales(csv(frame), missing_day_policy="zero")
-    assert set(statuses(result, "S2:A").iloc[96:]) == {"store_gap"}
+    assert set(statuses(result, "S2:A").iloc[17:]) == {"store_gap"}
 
 
 def test_never_seen_pairs_are_not_created() -> None:
@@ -141,7 +132,7 @@ def test_never_seen_pairs_are_not_created() -> None:
 
 
 def test_a_sparse_series_is_excluded_and_listed() -> None:
-    frame = drop(sales_rows(), "S1", "A", range(10, 40))
+    frame = drop(sales_rows(), "S1", "A", range(2, 8))
     result = import_sales(csv(frame), missing_day_policy="missing")
     assert not result.panel["id"].str.endswith(":S1:A").any()
     report = result.gap_report["too_sparse"]
@@ -152,15 +143,15 @@ def test_a_sparse_series_is_excluded_and_listed() -> None:
 def test_too_much_missing_data_overall_rejects_the_import() -> None:
     frame = sales_rows()
     for offset, item in enumerate(("A", "B", "C")):
-        frame = drop(frame, None, item, range(10 + offset, DAYS - 1, 4))
+        frame = drop(frame, None, item, range(2 + offset, DAYS - 1, 4))
     with pytest.raises(ImportRejectedError, match="post-launch days are missing"):
         import_sales(csv(frame), missing_day_policy="missing")
 
 
 def test_the_densified_panel_is_capped() -> None:
-    with pytest.raises(ImportRejectedError, match="densified panel would have 600 rows"):
+    with pytest.raises(ImportRejectedError, match="densified panel would have 120 rows"):
         import_sales(
-            csv(sales_rows()), missing_day_policy="zero", limits=ImportLimits(max_panel_rows=599)
+            csv(sales_rows()), missing_day_policy="zero", limits=ImportLimits(max_panel_rows=119)
         )
 
 
