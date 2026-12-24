@@ -8,8 +8,12 @@ Immutability is enforced in the application (ORM events), not by the database it
 
 Three groups of tables:
 
-- **Reference data:** `datasets`, `stores`, `products`, `series`, `daily_sales`. Loaded from a
-  validated panel and keyed by its dataset hash.
+- **Reference data:** `datasets`, `stores`, `products`, `series`, `daily_sales`,
+  `series_prices`, `calendar_days`. Loaded from a validated panel and keyed by its dataset hash.
+  Daily sales are stored compactly: rows that storage can imply (pre-launch days, and zeros with
+  the dataset's implied zero status) are left out, prices are stored as change points and SNAP
+  and events per store and day. `inventra.db.sparse` encodes and decodes them; read sales
+  through `services.batch.panel_from_db`, never from `daily_sales` alone.
 - **Model runs:** `model_runs` plus the rows each run produces, which reference it:
   `series_fits`, `forecasts`, `calibration_entries` and `recommendations`. A run and all its
   rows are written in one transaction, with the run's status already final. So readers never
@@ -75,6 +79,8 @@ class Dataset(Base):
     content_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
     import_format: Mapped[str | None] = mapped_column(String(20), nullable=True)
     import_options: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    implicit_zero_status: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    first_d_num: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
 
 class Store(Base):
@@ -106,10 +112,14 @@ class Series(Base):
     store_id: Mapped[str] = mapped_column(ForeignKey("stores.id"))
     dataset_id: Mapped[str] = mapped_column(ForeignKey("datasets.id"))
     unit: Mapped[str] = mapped_column(String(10), server_default="piece")
+    first_day: Mapped[date | None] = mapped_column(Date, nullable=True)
 
 
 class DailySales(Base):
-    """Recorded daily sales (gross units sold, in the series' unit), returns and price."""
+    """Stored daily sales rows (gross units sold, in the series' unit) and returns.
+
+    Only rows that storage cannot imply are present; see `inventra.db.sparse`.
+    """
 
     __tablename__ = "daily_sales"
 
@@ -119,7 +129,26 @@ class DailySales(Base):
     units: Mapped[float | None] = mapped_column(Float, nullable=True)
     returns_units: Mapped[float | None] = mapped_column(Float, nullable=True)
     day_status: Mapped[str] = mapped_column(String(20), server_default="observed")
-    sell_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+
+
+class SeriesPrice(Base):
+    """A price run: the series' price from `from_day` until its next run (NULL = unknown)."""
+
+    __tablename__ = "series_prices"
+
+    series_id: Mapped[str] = mapped_column(ForeignKey("series.id"), primary_key=True)
+    from_day: Mapped[date] = mapped_column(Date, primary_key=True)
+    price: Mapped[float | None] = mapped_column(Float, nullable=True)
+
+
+class CalendarDay(Base):
+    """SNAP flag and event name of one store on one day of a dataset."""
+
+    __tablename__ = "calendar_days"
+
+    dataset_id: Mapped[str] = mapped_column(ForeignKey("datasets.id"), primary_key=True)
+    store_id: Mapped[str] = mapped_column(ForeignKey("stores.id"), primary_key=True)
+    day: Mapped[date] = mapped_column(Date, primary_key=True)
     snap: Mapped[int] = mapped_column(Integer)
     event_name: Mapped[str | None] = mapped_column(String(60), nullable=True)
 
