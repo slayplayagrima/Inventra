@@ -20,6 +20,12 @@ case: encodings, delimiters, Excel, date formats, timezones, returns, weighed it
 gap rules. `daily_2stores_20days.csv` is the complete daily file that the gap tests remove rows
 from.
 
+`tests/conftest.py` builds `tiny_m5`, a small set of files in M5 format. The data pipeline,
+feature, model and batch tests use it. Every value in it is typed in that file, with no random
+numbers. Series that sell every day repeat a typed 14-day cycle. The intermittent and lumpy
+series sell every 3rd or 4th day. The file's docstring gives each designed series' measured
+demand class.
+
 ## Test noise in the statistical unit tests
 
 Several unit tests draw random numbers with a fixed seed, for example
@@ -30,9 +36,3 @@ tests.
 
 This noise is test input only. It is never stored, imported or shown in the product, and it
 does not stand in for shop data.
-
-## Still to replace
-
-`tests/conftest.py` builds `tiny_m5`, a small set of files in M5 format. Some of its series
-follow fixed patterns and some are random. The data pipeline, feature, model and batch tests
-use it. It will be replaced with fixed, documented test patterns in a separate change.
