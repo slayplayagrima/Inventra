@@ -9,6 +9,11 @@ directory. A few series are designed so tests can make exact claims about them:
 - late_launch: no sales for the first 40 days;
 - never: never sells;
 - missing_price: a steady seller whose price row for one week is deleted.
+
+Every value is typed in this file; nothing is random. Selling-every-day series repeat a typed
+14-day cycle; the intermittent and lumpy ones sell every 3rd or 4th day. Checked with
+`descriptive_segments`: smooth ADI 1.00 / CV2 0.016, erratic ADI 1.00 / CV2 3.71,
+intermittent ADI 2.98 / CV2 0.11, lumpy ADI 4.00 / CV2 0.81 (SBC cut-offs: ADI 1.32, CV2 0.49).
 """
 
 from collections.abc import Callable
@@ -80,8 +85,27 @@ def _calendar() -> pd.DataFrame:
     )
 
 
-def _every(step: int, sizes: tuple[int, ...]) -> Callable[[np.random.Generator], np.ndarray]:
-    def make(_: np.random.Generator) -> np.ndarray:
+# Typed 14-day cycles, repeated over SALES_DAYS. Every value is at least 1, so these series
+# sell every day (ADI = 1); their squared coefficient of variation (CV2) decides the class.
+SMOOTH_CYCLE = (9, 8, 10, 7, 9, 11, 8, 9, 10, 8, 7, 9, 10, 9)  # CV2 about 0.02: smooth
+ERRATIC_CYCLE = (1, 2, 1, 40, 2, 1, 2, 1, 2, 1, 2, 40, 1, 2)  # CV2 about 3.7: erratic
+FAST_CYCLE = (11, 10, 12, 9, 11, 13, 10, 11, 12, 10, 9, 11, 12, 11)  # stockout series
+SLOW_CYCLE = (6, 5, 7, 4, 6, 8, 5, 6, 7, 5, 4, 6, 7, 6)  # late-launch series
+
+Maker = Callable[[int], np.ndarray]
+
+
+def _cycle(values: tuple[int, ...]) -> Maker:
+    """Repeat `values` over the sales days, rotated by `shift` so fillers are not identical."""
+
+    def make(shift: int) -> np.ndarray:
+        return np.resize(np.roll(np.array(values, dtype=np.int64), -shift), SALES_DAYS)
+
+    return make
+
+
+def _every(step: int, sizes: tuple[int, ...]) -> Maker:
+    def make(_: int) -> np.ndarray:
         out = np.zeros(SALES_DAYS, dtype=np.int64)
         days = np.arange(0, SALES_DAYS, step)
         out[days] = np.resize(np.array(sizes), days.size)
@@ -90,31 +114,27 @@ def _every(step: int, sizes: tuple[int, ...]) -> Callable[[np.random.Generator],
     return make
 
 
-def _smooth(rng: np.random.Generator) -> np.ndarray:
-    return rng.poisson(8, SALES_DAYS) + 1
+_smooth = _cycle(SMOOTH_CYCLE)
+_erratic = _cycle(ERRATIC_CYCLE)
 
 
-def _erratic(rng: np.random.Generator) -> np.ndarray:
-    return rng.choice([1, 2, 40], size=SALES_DAYS, p=[0.45, 0.45, 0.10])
-
-
-def _stockout(rng: np.random.Generator) -> np.ndarray:
-    out = rng.poisson(10, SALES_DAYS) + 1
+def _stockout(shift: int) -> np.ndarray:
+    out = _cycle(FAST_CYCLE)(shift)
     out[STOCKOUT_RUN[0] : STOCKOUT_RUN[1]] = 0
     return out
 
 
-def _late_launch(rng: np.random.Generator) -> np.ndarray:
-    out = rng.poisson(5, SALES_DAYS) + 1
+def _late_launch(shift: int) -> np.ndarray:
+    out = _cycle(SLOW_CYCLE)(shift)
     out[:LATE_LAUNCH_DAYS] = 0
     return out
 
 
-def _never(_: np.random.Generator) -> np.ndarray:
+def _never(_: int) -> np.ndarray:
     return np.zeros(SALES_DAYS, dtype=np.int64)
 
 
-DESIGNED: dict[str, Callable[[np.random.Generator], np.ndarray]] = {
+DESIGNED: dict[str, Maker] = {
     "smooth": _smooth,
     "erratic": _erratic,
     "intermittent": _every(3, (1, 2)),
@@ -131,18 +151,22 @@ def build_tiny_m5(data_dir: Path) -> TinyM5:
     """Write the tiny dataset under `data_dir/raw/m5` and return its description."""
     raw_dir = data_dir / "raw" / "m5"
     raw_dir.mkdir(parents=True)
-    rng = np.random.default_rng(0)
-    makers = list(DESIGNED.items()) + [(f"filler_{i}", FILLERS[i % 4]) for i in range(16)]
+    # Shifts keep the cycle-based series distinct from each other (missing_price is the smooth
+    # cycle rotated by a week; fillers are rotated by their number plus one).
+    shifts = {"missing_price": 7}
+    makers = [(kind, make, shifts.get(kind, 0)) for kind, make in DESIGNED.items()] + [
+        (f"filler_{i}", FILLERS[i % 4], i + 1) for i in range(16)
+    ]
 
     rows: list[dict[str, object]] = []
     kinds: dict[str, str] = {}
-    for number, (kind, make) in enumerate(makers, start=1):
+    for number, (kind, make, shift) in enumerate(makers, start=1):
         store = STORES[number % 3]
         cat = CATEGORIES[(number // 3) % 3]
         item = f"{cat}_1_{number:03d}"
         series_id = f"{item}_{store}_evaluation"
         kinds[kind] = series_id
-        values = make(rng)
+        values = make(shift)
         row: dict[str, object] = {
             "id": series_id,
             "item_id": item,
