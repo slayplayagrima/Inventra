@@ -1,4 +1,12 @@
-"""Fixtures and data builders shared by the API tests (imported by each test module)."""
+"""Fixtures and data shared by the API tests (imported by each test module).
+
+Sales data comes from files, never from generators:
+
+- `daily_frame()`: the hand-written daily fixture (2 stores x 3 items x 20 days), for upload
+  validation and bookkeeping tests that do not forecast;
+- `retail_bytes()`: real bill lines from UCI Online Retail II (tests/fixtures/online_retail_ii),
+  for tests that run forecasts, recommendations and exports.
+"""
 
 import json
 import secrets
@@ -7,7 +15,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import numpy as np
 import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
@@ -23,8 +30,26 @@ from inventra.services.jobs import JobRunner
 API_KEY = secrets.token_urlsafe(24)
 HEADERS = {"X-API-Key": API_KEY}
 FIXTURES = Path(__file__).resolve().parents[1] / "ingest" / "fixtures"
-START = pd.Timestamp("2024-01-01")
-DAYS = 100
+RETAIL = Path(__file__).resolve().parents[1] / "fixtures" / "online_retail_ii" / "lines.csv"
+RETAIL_STORE = "UK_ONLINE"
+RETAIL_ITEMS = ("20725", "21212", "22386", "22993", "72760B", "82482")
+RETAIL_FORM = {
+    "missing_day_policy": "zero",
+    "format": "lines",
+    "timezone": "Europe/London",
+    "column_mapping": json.dumps(
+        {
+            "item_id": "StockCode",
+            "units": "Quantity",
+            "timestamp": "InvoiceDate",
+            "sell_price": "Price",
+            "bill_id": "Invoice",
+        }
+    ),
+}
+# The retailer does not trade on Saturdays: the extract has 19 store-wide closed days (17
+# Saturdays and 2 bank holidays), above the default allowance of 7.
+RETAIL_CLOSED_DAYS = 19
 
 
 @dataclass
@@ -63,21 +88,35 @@ def api(tmp_path: Path) -> Iterator[Api]:
         yield built
 
 
-def sales_frame(items: tuple[str, ...] = ("A", "B", "C")) -> pd.DataFrame:
-    """Complete daily rows for two stores, with deterministic Poisson units and no prices."""
-    rng = np.random.default_rng(7)
-    return pd.DataFrame(
-        [
-            {
-                "date": (START + pd.Timedelta(days=d)).strftime("%Y-%m-%d"),
-                "store_id": store,
-                "item_id": item,
-                "units": int(rng.poisson(4)),
-            }
-            for store in ("S1", "S2")
-            for item in items
-            for d in range(DAYS)
-        ]
+@pytest.fixture
+def retail_api(tmp_path: Path) -> Iterator[Api]:
+    """As `api`, with a closure allowance that accepts the retailer's closed Saturdays."""
+    built = build_api(make_settings(tmp_path, closure_day_allowance=RETAIL_CLOSED_DAYS))
+    with built.client:
+        yield built
+
+
+def daily_frame() -> pd.DataFrame:
+    """The hand-written daily fixture: every store x item pair recorded on 20 days."""
+    return pd.read_csv(
+        FIXTURES / "daily_2stores_20days.csv", dtype={"store_id": str, "item_id": str}
+    )
+
+
+def retail_bytes(rename: dict[str, str] | None = None) -> bytes:
+    """The Online Retail II extract; `rename` replaces item codes (ids only, never quantities)."""
+    frame = pd.read_csv(RETAIL, dtype=str, keep_default_na=False)
+    if rename:
+        frame["StockCode"] = frame["StockCode"].replace(rename)
+    return frame.to_csv(index=False, lineterminator="\n").encode()
+
+
+def import_retail(api: Api, body: bytes | None = None) -> Any:
+    return api.client.post(
+        "/api/v1/imports/sales",
+        headers=HEADERS,
+        files={"file": ("lines.csv", body or RETAIL.read_bytes(), "text/csv")},
+        data=RETAIL_FORM,
     )
 
 

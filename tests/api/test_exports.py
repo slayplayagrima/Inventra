@@ -1,4 +1,4 @@
-"""End to end: import, forecast job, order list and forecast CSVs anchored on one run."""
+"""End to end on real bill lines (Online Retail II): import, forecast job and both CSVs."""
 
 import csv
 import io
@@ -6,28 +6,37 @@ import io
 import pytest
 from api_support import (
     HEADERS,
+    RETAIL_ITEMS,
+    RETAIL_STORE,
     Api,
     api,
+    daily_frame,
     fixture_bytes,
     import_calibration,
+    import_retail,
     import_sales,
     import_stock,
-    sales_frame,
+    retail_api,
+    retail_bytes,
     upload_sales,
 )
 
 from inventra.services.exports import safe_cell, to_csv
 
-__all__ = ["api"]
+__all__ = ["api", "retail_api"]
 
 
 def _rows(text: str) -> list[dict[str, str]]:
     return list(csv.DictReader(io.StringIO(text)))
 
 
-def _run_pipeline(api: Api, items: tuple[str, ...] = ("A", "B", "C")) -> dict[str, str]:
-    dataset = import_sales(api, sales_frame(items)).json()["dataset_id"]
-    stock = f"store_id,item_id,on_hand\nS1,{items[0]},2\nS2,{items[1]},40\n".encode()
+def _run_pipeline(api: Api, rename: dict[str, str] | None = None) -> dict[str, str]:
+    imported = import_retail(api, retail_bytes(rename) if rename else None)
+    assert imported.status_code == 201, imported.text
+    dataset = imported.json()["dataset_id"]
+    first, second = (rename or {}).get("20725", "20725"), (rename or {}).get("22386", "22386")
+    stock = f"store_id,item_id,on_hand\n{RETAIL_STORE},{first},2\n{RETAIL_STORE},{second},40\n"
+    stock = stock.encode()
     assert import_stock(api, dataset, stock).status_code == 201
     assert import_calibration(api).status_code == 201
     started = api.client.post(
@@ -41,7 +50,8 @@ def _run_pipeline(api: Api, items: tuple[str, ...] = ("A", "B", "C")) -> dict[st
     return {"dataset": dataset, **job["result"]}
 
 
-def test_order_list_covers_every_series_with_reasons(api: Api) -> None:
+def test_order_list_covers_every_series_with_reasons(retail_api: Api) -> None:
+    api = retail_api
     result = _run_pipeline(api)
     run = result["recommendation_run_id"]
     response = api.client.get(
@@ -54,7 +64,10 @@ def test_order_list_covers_every_series_with_reasons(api: Api) -> None:
     assert response.headers["x-inventra-dataset"] == result["dataset"]
     rows = _rows(response.text)
     ok = [r for r in rows if r["status"] == "ok"]
-    assert {(r["store_id"], r["item_id"]) for r in ok} == {("S1", "A"), ("S2", "B")}
+    assert {(r["store_id"], r["item_id"]) for r in ok} == {
+        (RETAIL_STORE, "20725"),
+        (RETAIL_STORE, "22386"),
+    }
     assert all(r["calibration_status"] == "transferred" for r in ok)
     assert {r["calibration_status_on_benchmark"] for r in ok} == {"not_validated"}
     assert all("not validated on this dataset" in r["warnings"] for r in ok)
@@ -86,21 +99,26 @@ def test_order_list_lists_weighed_items_without_a_quantity(api: Api) -> None:
     assert [r["item_id"] for r in weighed] == ["MILK", "ONION"]
     assert {r["order_quantity"] for r in weighed} == {""}
     assert {r["safety_stock"] for r in weighed} == {""}
+    run = api.client.get(f"/api/v1/runs/{job['result']['forecast_run_id']}", headers=HEADERS)
+    assert run.json()["config"]["unpriced_mask"].startswith("not applied")  # no prices here
 
 
-def test_forecast_export_uses_the_parent_forecast_run(api: Api) -> None:
+def test_forecast_export_uses_the_parent_forecast_run(retail_api: Api) -> None:
+    api = retail_api
     result = _run_pipeline(api)
     response = api.client.get(
         f"/api/v1/exports/{result['recommendation_run_id']}/forecasts.csv", headers=HEADERS
     )
     rows = _rows(response.text)
-    assert len(rows) == 6 * 28
-    assert rows[0]["day"] == "2024-04-10" and rows[0]["h"] == "1"
+    assert len(rows) == len(RETAIL_ITEMS) * 28
+    assert rows[0]["day"] == "2011-08-31" and rows[0]["h"] == "1"
     run = api.client.get(f"/api/v1/runs/{result['forecast_run_id']}", headers=HEADERS).json()
-    assert run["kind"] == "forecast" and run["config"]["unpriced_mask"].startswith("not applied")
+    assert run["kind"] == "forecast"
+    assert "unpriced_mask" not in run["config"]  # the bill lines carry prices
 
 
-def test_unsupported_settings_and_unknown_runs_are_404(api: Api) -> None:
+def test_unsupported_settings_and_unknown_runs_are_404(retail_api: Api) -> None:
+    api = retail_api
     result = _run_pipeline(api)
     run = result["recommendation_run_id"]
     bad = api.client.get(
@@ -110,13 +128,16 @@ def test_unsupported_settings_and_unknown_runs_are_404(api: Api) -> None:
     assert api.client.get("/api/v1/exports/nope/orders.csv", headers=HEADERS).status_code == 404
 
 
-def test_spreadsheet_formulas_in_ids_are_neutralised(api: Api) -> None:
-    result = _run_pipeline(api, items=("=HYPERLINK(1)", "+SUM(A1)", "@cmd"))
+def test_spreadsheet_formulas_in_ids_are_neutralised(retail_api: Api) -> None:
+    api = retail_api
+    rename = {"20725": "=HYPERLINK(1)", "22386": "+SUM(A1)", "21212": "@cmd"}
+    result = _run_pipeline(api, rename)
     response = api.client.get(
         f"/api/v1/exports/{result['recommendation_run_id']}/orders.csv", headers=HEADERS
     )
     items = {r["item_id"] for r in _rows(response.text)}
-    assert items == {"'=HYPERLINK(1)", "'+SUM(A1)", "'@cmd"}
+    assert {"'=HYPERLINK(1)", "'+SUM(A1)", "'@cmd"} <= items
+    assert not any(i.startswith(("=", "+", "@")) for i in items)
 
 
 @pytest.mark.parametrize("prefix", ["=", "+", "-", "@", "\t", "\r"])
@@ -127,7 +148,7 @@ def test_safe_cell_escapes_every_formula_prefix(prefix: str) -> None:
 
 
 def test_a_second_job_while_one_runs_gets_409(api: Api) -> None:
-    dataset = import_sales(api, sales_frame()).json()["dataset_id"]
+    dataset = import_sales(api, daily_frame()).json()["dataset_id"]
     assert api.runner._lock.acquire(blocking=False)
     try:
         response = api.client.post(
@@ -138,8 +159,9 @@ def test_a_second_job_while_one_runs_gets_409(api: Api) -> None:
     assert response.status_code == 409
 
 
-def test_a_job_without_stock_fails_and_says_why(api: Api) -> None:
-    dataset = import_sales(api, sales_frame()).json()["dataset_id"]
+def test_a_job_without_stock_fails_and_says_why(retail_api: Api) -> None:
+    api = retail_api
+    dataset = import_retail(api).json()["dataset_id"]
     import_calibration(api)
     job = api.client.post("/api/v1/jobs/forecast", headers=HEADERS, json={"dataset_id": dataset})
     api.runner.wait(job.json()["id"], timeout=120)
