@@ -51,6 +51,23 @@ DateFormatForm = Annotated[
     DateFormat | None,
     Form(description="how dates are written; default YYYY-MM-DD (other formats are never guessed)"),
 ]
+ClosedWeekdaysForm = Annotated[
+    str | None,
+    Form(
+        max_length=100,
+        description="weekdays the shop is always closed, such as SAT or SAT,SUN; store-wide days "
+        "without sales on them are 'closed' and do not count as gaps (never guessed; the preview "
+        "suggests them)",
+    ),
+]
+ReturnPrefixForm = Annotated[
+    str | None,
+    Form(
+        max_length=20,
+        description="lines only, needs bill_id: negative lines are returns only on bills starting "
+        "with this prefix (such as C); other negative lines are stock adjustments",
+    ),
+]
 TimezoneForm = Annotated[
     str | None,
     Form(
@@ -93,6 +110,8 @@ def import_sales_csv(
     sheet: SheetForm = None,
     date_format: DateFormatForm = None,
     timezone: TimezoneForm = None,
+    closed_weekdays: ClosedWeekdaysForm = None,
+    return_bill_prefix: ReturnPrefixForm = None,
 ) -> SalesImportOut:
     """Import sales as a new, content-addressed dataset (idempotent).
 
@@ -107,6 +126,8 @@ def import_sales_csv(
         sheet=sheet,
         date_format=date_format,
         timezone=timezone,
+        closed_weekdays=closed_weekdays,
+        return_bill_prefix=return_bill_prefix,
     )
     with factory() as session:
         created = session.get(Dataset, result.dataset_id) is None
@@ -134,6 +155,7 @@ def preview_sales_file(
     sheet: SheetForm = None,
     date_format: DateFormatForm = None,
     timezone: TimezoneForm = None,
+    return_bill_prefix: ReturnPrefixForm = None,
 ) -> SalesPreviewOut:
     """Show how the first rows would be read, with a suggested column mapping. Saves nothing."""
     return SalesPreviewOut(
@@ -143,6 +165,7 @@ def preview_sales_file(
             sheet=sheet,
             date_format=date_format,
             timezone=timezone,
+            return_bill_prefix=return_bill_prefix,
             column_mapping=_mapping(column_mapping),
         )
     )

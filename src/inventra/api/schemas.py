@@ -86,6 +86,17 @@ class SalesPreviewOut(BaseModel):
     date_format_candidates: list[str] = Field(
         description="supported date formats that read every sampled date"
     )
+    suggested_closed_weekdays: list[str] = Field(
+        default_factory=list,
+        description="weekdays without sales in at least 90% of their weeks in every store "
+        "(whole file); send as closed_weekdays to apply",
+    )
+    closed_weekdays_by_store: dict[str, list[str]] = Field(default_factory=dict)
+    suggested_return_bill_prefix: str | None = Field(
+        default=None,
+        description="leading letters shared by every fully negative bill (whole file); send as "
+        "return_bill_prefix to apply",
+    )
     sample: list[dict[str, Any]]
     errors: list[dict[str, Any]]
     day_assignment: dict[str, Any] | None = None
