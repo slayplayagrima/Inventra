@@ -93,12 +93,15 @@ def _count(factory: sessionmaker[Session], table: Any, **where: Any) -> int:
 def test_load_is_complete_and_idempotent(
     factory: sessionmaker[Session], tiny_panel: pd.DataFrame
 ) -> None:
-    """Loading writes every daily row once; loading the same dataset again is a no-op."""
+    """Loading stores the panel compactly once; loading the same dataset again is a no-op."""
     batch.load_dataset(factory, tiny_panel, HASH, "tiny")
+    stored = _count(factory, DailySales)
     batch.load_dataset(factory, tiny_panel, HASH, "tiny")
-    assert _count(factory, DailySales) == len(tiny_panel)
+    assert _count(factory, DailySales) == stored
+    assert 0 < stored < len(tiny_panel)  # zero days are implied, not stored
     with factory() as session:
         back = batch.panel_from_db(session, HASH)
+    assert len(back) == len(tiny_panel)
     source = tiny_panel.sort_values(["id", "d_num"]).reset_index(drop=True)
     assert np.array_equal(back["sales"].to_numpy(), source["sales"].to_numpy())
     np.testing.assert_allclose(back["sell_price"], source["sell_price"], equal_nan=True)
