@@ -38,6 +38,18 @@ because a UTC export does not say where the store is).
 A bill-line export never contains rows for items that did not sell, so for `lines` the `zero`
 policy is usually right; a day without any bill at a store is still a store gap, not zero.
 
+**Weekly closing days** (`closed_weekdays`, for example "SAT" or "SAT,SUN", declared by the
+shop and never guessed): a store-wide day without rows that falls on a declared weekday is
+`closed`. It is stored as missing and masked like a store gap, but it does not count towards
+the closure allowance or the missing share. A declared weekday on which the store did sell is
+an ordinary day. The preview suggests weekdays with no rows in at least 90% of their weeks.
+
+**Stock adjustments** (`return_bill_prefix`, `lines` only, needs `bill_id`): when given, a
+negative line is a return only if its bill starts with the prefix (or its `is_return` flag is
+set); any other negative line is a stock adjustment (damage, write-off), left out of both
+demand and returns and counted in the report. Without it, every negative line is a return. The
+preview suggests a prefix when every fully negative bill starts with the same letters.
+
 Store x item pairs that never appear are not created; their count is reported as "no history".
 The missing share (missing days over post-launch days) is checked per series and overall: a
 series above `max_missing_share` is excluded and listed as "too sparse"; an overall share above
@@ -90,6 +102,10 @@ UNITS: dict[str, tuple[str, float]] = {
 RETURN_TRUE = frozenset({"1", "true", "yes", "y", "return", "returned", "r", "refund"})
 RETURN_FALSE = frozenset({"", "0", "false", "no", "n", "sale", "sold", "s"})
 _OFFSET = r"(Z|[+-]\d{2}:?\d{2})$"
+WEEKDAYS = ("MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN")
+CLOSED_SUGGESTION_SHARE = 0.9
+CLOSED_SUGGESTION_MIN_WEEKS = 4
+_PREFIX = re.compile(r"^[^0-9]*")
 _ZONE_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_+-]*(/[A-Za-z0-9_+-]+)*$")
 
 
@@ -120,6 +136,40 @@ def zone(name: str | None) -> ZoneInfo | None:
         raise ImportRejectedError(
             "timezone must be an IANA name such as Asia/Kolkata", {"timezone": name}
         ) from exc
+
+
+def closed_weekdays_parse(value: str | None) -> tuple[int, ...]:
+    """Weekday numbers (Monday = 0) from a list such as "SAT,SUN" (empty when not given)."""
+    if value is None or value.strip() == "":
+        return ()
+    full = ("MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY", "SUNDAY")
+    days: set[int] = set()
+    for part in re.split(r"[\s,;]+", value.strip().upper()):
+        if part in WEEKDAYS:
+            days.add(WEEKDAYS.index(part))
+        elif part in full:
+            days.add(full.index(part))
+        elif part:
+            raise ImportRejectedError(
+                "closed_weekdays must list weekdays such as SAT or SAT,SUN",
+                {"value": value[:100]},
+            )
+    if len(days) == len(WEEKDAYS):
+        raise ImportRejectedError("closed_weekdays cannot close every day of the week")
+    return tuple(sorted(days))
+
+
+def _bill_prefix(value: str | None, fmt: str, mapped: dict[str, str]) -> str | None:
+    if value is None or value.strip() == "":
+        return None
+    if fmt != "lines":
+        raise ImportRejectedError("return_bill_prefix applies to format='lines' only")
+    if "bill_id" not in mapped:
+        raise ImportRejectedError("return_bill_prefix needs a bill_id column (map one)")
+    prefix = value.strip()
+    if len(prefix) > 20:
+        raise ImportRejectedError("return_bill_prefix must be at most 20 characters")
+    return prefix
 
 
 def _fields(fmt: SalesFormat) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
@@ -259,7 +309,11 @@ def _timestamp_days(
 
 
 def _parse(
-    frame: pd.DataFrame, fmt: SalesFormat, date_format: str | None, tz: ZoneInfo | None
+    frame: pd.DataFrame,
+    fmt: SalesFormat,
+    date_format: str | None,
+    tz: ZoneInfo | None,
+    return_bill_prefix: str | None = None,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
     """Validated rows (daily) or lines with gross units, returns, price and unit."""
     check_ids(frame)
@@ -286,18 +340,41 @@ def _parse(
             frame["date"] = parse_dates(frame["date"], "date", date_format)
             info["day_assignment"] = {"rule": "the date column is the store's day"}
         quantity = _quantity(frame["units"], "units", piece, signed=True)
-        is_return = quantity < 0
-        if "is_return" in frame:
-            is_return |= _return_flags(frame["is_return"])
+        flagged = (
+            _return_flags(frame["is_return"])
+            if "is_return" in frame
+            else pd.Series(False, index=frame.index)
+        )
+        negative = quantity < 0
+        adjustment = pd.Series(False, index=frame.index)
+        if return_bill_prefix is not None:
+            on_return_bill = frame["bill_id"].str.strip().str.startswith(return_bill_prefix)
+            adjustment = negative & ~on_return_bill & ~flagged
+        is_return = (negative | flagged) & ~adjustment
         magnitude = quantity.abs()
-        frame["units"] = magnitude.where(~is_return, 0.0)
-        frame["returns_units"] = magnitude.where(is_return, 0.0)
         info["lines"] = {
             "n_lines": len(frame),
             "n_return_lines": int(is_return.sum()),
         }
+        if return_bill_prefix is not None:
+            info["lines"]["return_bill_prefix"] = return_bill_prefix
+            info["lines"]["n_adjustment_lines"] = int(adjustment.sum())
+            info["lines"]["adjustment_units"] = round(
+                float((magnitude * factor)[adjustment].sum()), 6
+            )
+            info["lines"]["adjustment_note"] = (
+                "negative lines on bills without the return prefix are stock adjustments; "
+                "they are neither demand nor returns"
+            )
         if "bill_id" in frame:
             info["lines"]["n_bills"] = int(frame["bill_id"].str.strip().nunique())
+        frame["units"] = magnitude.where(~is_return, 0.0)
+        frame["returns_units"] = magnitude.where(is_return, 0.0)
+        if adjustment.any():
+            keep_lines = ~adjustment.to_numpy()
+            frame = frame[keep_lines]
+            factor = factor[keep_lines]
+            unit = unit[keep_lines]
     frame["sell_price"] = _prices(frame)
     for name in ("units", "returns_units"):
         if name in frame:
@@ -352,6 +429,7 @@ def _content_hash(
     *,
     has_returns: bool,
     whole_units: bool,
+    extra_rules: dict[str, Any] | None = None,
 ) -> tuple[str, str]:
     """(content SHA-256, dataset id) over normalised rows, mapping, policy and thresholds.
 
@@ -385,6 +463,7 @@ def _content_hash(
         "missing_day_policy": policy,
         "closure_day_allowance": limits.closure_day_allowance,
         "max_missing_share": limits.max_missing_share,
+        **(extra_rules or {}),
     }
     return content, hashlib.sha256(json.dumps(rules, sort_keys=True).encode()).hexdigest()
 
@@ -399,6 +478,8 @@ def import_sales(
     sheet: str | None = None,
     date_format: str | None = None,
     timezone: str | None = None,
+    closed_weekdays: str | None = None,
+    return_bill_prefix: str | None = None,
     max_uncompressed_bytes: int = MAX_UNCOMPRESSED_BYTES,
 ) -> SalesImport:
     """Validate a sales file (CSV or .xlsx) and build a dense panel with explicit day statuses."""
@@ -406,10 +487,12 @@ def import_sales(
         raise ImportRejectedError("missing_day_policy must be 'zero' or 'missing'")
     _check_options(format, date_format)
     tz = zone(timezone)
+    closed = closed_weekdays_parse(closed_weekdays)
     limits = limits or ImportLimits()
     head = read_table(raw, sheet=sheet, nrows=0, max_uncompressed_bytes=max_uncompressed_bytes)
     required, optional, one_of = _fields(format)
     mapping = columns.resolve(head.header, column_mapping, required, optional, one_of)
+    prefix = _bill_prefix(return_bill_prefix, format, mapping)
     wanted = set(mapping.values())
     table = read_table(
         raw,
@@ -431,7 +514,9 @@ def import_sales(
         raise ImportRejectedError("file has no data rows")
     frame = frame.rename(columns={source: name for name, source in mapping.items()})
     rows_in_file = len(frame)
-    frame, parse_info = _parse(frame, format, date_format, tz)
+    frame, parse_info = _parse(frame, format, date_format, tz, prefix)
+    if frame.empty:
+        raise ImportRejectedError("file has no sales or return lines (only stock adjustments)")
     if format == "lines":
         _check_attributes(frame)
         frame = _aggregate(frame)
@@ -443,8 +528,22 @@ def import_sales(
                 {"rows": bad_rows(duplicated)},
             )
         _check_attributes(frame)
-    options = {"format": format, "date_format": date_format, "timezone": timezone, **table.info}
-    return _build(frame, mapping, missing_day_policy, limits, rows_in_file, parse_info, options)
+    options: dict[str, Any] = {
+        "format": format,
+        "date_format": date_format,
+        "timezone": timezone,
+        **table.info,
+    }
+    extra: dict[str, Any] = {}
+    if closed:
+        options["closed_weekdays"] = [WEEKDAYS[d] for d in closed]
+        extra["closed_weekdays"] = options["closed_weekdays"]
+    if prefix is not None:
+        options["return_bill_prefix"] = prefix
+        extra["return_bill_prefix"] = prefix
+    return _build(
+        frame, mapping, missing_day_policy, limits, rows_in_file, parse_info, options, closed, extra
+    )
 
 
 def _build(
@@ -455,6 +554,8 @@ def _build(
     rows_in_file: int,
     parse_info: dict[str, Any],
     options: dict[str, Any],
+    closed_days_of_week: tuple[int, ...] = (),
+    extra_rules: dict[str, Any] | None = None,
 ) -> SalesImport:
     first_day = frame["date"].min()
     n_days = int((frame["date"].max() - first_day).days) + 1
@@ -482,6 +583,7 @@ def _build(
         limits,
         has_returns=has_returns,
         whole_units=whole_units,
+        extra_rules=extra_rules,
     )
     pair_index = {(s, i): k for k, (s, i) in enumerate(pairs.itertuples(index=False))}
     row_pair = np.array(
@@ -498,25 +600,33 @@ def _build(
         returns[row_pair, row_day] = frame["returns_units"].to_numpy()
     observed = ~np.isnan(units)
 
-    # store-wide gap days: after the store's first row, no row for any of its items
+    # store-wide gap days: after the store's first row, no row for any of its items; those on a
+    # declared closing weekday are `closed` instead
     stores = sorted(pairs["store_id"].unique())
     pair_store = pairs["store_id"].to_numpy()
+    weekday = (first_day.day_of_week + np.arange(n_days)) % 7
+    on_closing_day = np.isin(weekday, closed_days_of_week)
     store_gap = np.zeros((n_pairs, n_days), dtype=bool)
+    store_closed = np.zeros((n_pairs, n_days), dtype=bool)
     store_report: dict[str, Any] = {}
     over_allowance: dict[str, int] = {}
     for store in stores:
         members = pair_store == store
         has_data = observed[members].any(axis=0)
-        closed = ~has_data
-        closed[: int(np.flatnonzero(has_data)[0])] = False
-        store_gap[members] = closed
+        empty = ~has_data
+        empty[: int(np.flatnonzero(has_data)[0])] = False
+        store_closed[members] = empty & on_closing_day
+        gap = empty & ~on_closing_day
+        store_gap[members] = gap
         closed_days = [
-            str((first_day + pd.Timedelta(days=int(d))).date()) for d in np.flatnonzero(closed)
+            str((first_day + pd.Timedelta(days=int(d))).date()) for d in np.flatnonzero(gap)
         ]
         store_report[store] = {
             "store_gap_days": len(closed_days),
             "dates": closed_days[:REPORT_SAMPLE],
         }
+        if closed_days_of_week:
+            store_report[store]["closed_days"] = int((empty & on_closing_day).sum())
         if len(closed_days) > limits.closure_day_allowance:
             over_allowance[store] = len(closed_days)
     if over_allowance:
@@ -530,13 +640,15 @@ def _build(
     first_row = observed.argmax(axis=1)
     last_row = n_days - 1 - observed[:, ::-1].argmax(axis=1)
     prelaunch = day_index[None, :] < first_row[:, None]
-    absent = ~observed & ~prelaunch & ~store_gap
+    closed = store_closed & ~prelaunch
+    absent = ~observed & ~prelaunch & ~store_gap & ~closed
     trailing = absent & (day_index[None, :] > last_row[:, None])
     inner = absent & ~trailing
 
     status = np.full((n_pairs, n_days), "observed", dtype=object)
     status[prelaunch] = "prelaunch"
     status[store_gap & ~prelaunch] = "store_gap"
+    status[closed] = "closed"
     if missing_day_policy == "zero":
         status[absent] = "zero_filled"
         units[absent] = 0.0
@@ -546,7 +658,7 @@ def _build(
         status[trailing] = "trailing_gap"
         missing = (store_gap & ~prelaunch) | absent
 
-    post_launch = (~prelaunch).sum(axis=1)
+    post_launch = (~prelaunch & ~closed).sum(axis=1)
     series_missing = missing.sum(axis=1)
     share = series_missing / np.maximum(post_launch, 1)
     overall = float(series_missing.sum() / max(int(post_launch.sum()), 1))
@@ -581,6 +693,8 @@ def _build(
             "trailing_gap",
         )
     }
+    if closed_days_of_week:
+        counts["closed"] = int((status[keep] == "closed").sum())
     item_units = frame.drop_duplicates("item_id")["unit"].value_counts()
     gap_report: dict[str, Any] = {
         "rows_in_file": rows_in_file,
@@ -617,6 +731,8 @@ def _build(
         },
         **parse_info,
     }
+    if closed_days_of_week:
+        gap_report["closed_weekdays"] = [WEEKDAYS[d] for d in closed_days_of_week]
 
     kept = np.flatnonzero(keep)
     attributes = frame.drop_duplicates(["store_id", "item_id"]).set_index(["store_id", "item_id"])
@@ -689,6 +805,42 @@ def _date_candidates(values: pd.Series) -> list[str]:
     ]
 
 
+def _suggest_closed_weekdays(rows: pd.DataFrame) -> dict[str, Any]:
+    """Weekdays without rows in at least 90% of their weeks, in every store of the file."""
+    per_store: dict[str, list[str]] = {}
+    for store, part in rows.groupby("store_id", sort=True):
+        days = pd.DatetimeIndex(part["date"].dt.normalize().unique())
+        span = pd.date_range(days.min(), days.max(), freq="D")
+        names = []
+        for number, name in enumerate(WEEKDAYS):
+            weeks = int((span.day_of_week == number).sum())
+            if weeks < CLOSED_SUGGESTION_MIN_WEEKS:
+                continue
+            open_days = int((days.day_of_week == number).sum())
+            if (weeks - open_days) / weeks >= CLOSED_SUGGESTION_SHARE:
+                names.append(name)
+        per_store[str(store)] = names
+    common = [n for n in WEEKDAYS if per_store and all(n in v for v in per_store.values())]
+    return {"suggested": common, "by_store": dict(list(per_store.items())[:REPORT_SAMPLE])}
+
+
+def _suggest_bill_prefix(frame: pd.DataFrame) -> str | None:
+    """The shared leading letters of every fully negative bill, if they all share them."""
+    if "bill_id" not in frame or "units" not in frame:
+        return None
+    quantity = pd.to_numeric(frame["units"].str.strip(), errors="coerce")
+    bills = frame["bill_id"].str.strip()
+    negative = quantity.lt(0).groupby(bills).all()
+    fully_negative = negative[negative].index
+    if len(fully_negative) == 0:
+        return None
+    prefixes = {_PREFIX.match(str(bill)).group(0) for bill in fully_negative}  # type: ignore[union-attr]
+    if len(prefixes) != 1:
+        return None
+    prefix = prefixes.pop()
+    return prefix if prefix.strip() != "" else None
+
+
 def preview_sales(
     raw: bytes,
     *,
@@ -696,6 +848,7 @@ def preview_sales(
     sheet: str | None = None,
     date_format: str | None = None,
     timezone: str | None = None,
+    return_bill_prefix: str | None = None,
     column_mapping: dict[str, str] | None = None,
     n_rows: int = PREVIEW_ROWS,
     max_uncompressed_bytes: int = MAX_UNCOMPRESSED_BYTES,
@@ -703,7 +856,9 @@ def preview_sales(
     """Read the first rows and report how they would be imported. Nothing is stored.
 
     Errors are collected rather than raised. The suggested mapping comes from common export
-    header names; send it back as `column_mapping` to use it.
+    header names; send it back as `column_mapping` to use it. `suggested_closed_weekdays` and
+    `suggested_return_bill_prefix` are read from the whole file and are only suggestions: they
+    apply only when sent back as `closed_weekdays` and `return_bill_prefix`.
     """
     out: dict[str, Any] = {
         "saved": False,
@@ -715,6 +870,9 @@ def preview_sales(
         "suggested_mapping": {},
         "mapping_used": None,
         "date_format_candidates": [],
+        "suggested_closed_weekdays": [],
+        "closed_weekdays_by_store": {},
+        "suggested_return_bill_prefix": None,
         "sample": [],
         "errors": [],
     }
@@ -753,13 +911,46 @@ def preview_sales(
         out["date_format_candidates"] = _date_candidates(frame[day_field])
         if frame.empty:
             raise ImportRejectedError("file has no data rows")
-        rows, info = _parse(frame.copy(), format, date_format, tz)
+        prefix = _bill_prefix(return_bill_prefix, format, mapping)
+        rows, info = _parse(frame.copy(), format, date_format, tz, prefix)
         out.update(info)
         shown = ["date", "store_id", "item_id", "units", "returns_units", "unit", "sell_price"]
         view = rows[[c for c in shown if c in rows]].copy()
         view["date"] = view["date"].dt.strftime("%Y-%m-%d")
         view = view.astype(object).where(view.notna(), None)
         out["sample"] = view.to_dict(orient="records")
+        _whole_file_suggestions(out, raw, sheet, mapping, format, date_format, tz, prefix)
     except ImportRejectedError as exc:
         out["errors"].append(_error(exc))
     return out
+
+
+def _whole_file_suggestions(
+    out: dict[str, Any],
+    raw: bytes,
+    sheet: str | None,
+    mapping: dict[str, str],
+    fmt: SalesFormat,
+    date_format: str | None,
+    tz: ZoneInfo | None,
+    prefix: str | None,
+) -> None:
+    """Fill the closed-weekday and return-prefix suggestions from every row of the file."""
+    wanted = set(mapping.values())
+    whole = read_table(
+        raw,
+        sheet=sheet,
+        usecols=lambda name: name in wanted,
+        nrows=ImportLimits().max_import_rows,
+    ).frame
+    whole = whole.rename(columns={source: name for name, source in mapping.items()})
+    if fmt == "lines":
+        out["suggested_return_bill_prefix"] = _suggest_bill_prefix(whole)
+    try:
+        rows, _ = _parse(whole.copy(), fmt, date_format, tz, prefix)
+    except ImportRejectedError:
+        return  # the sample's errors already say what to fix
+    if not rows.empty:
+        closed = _suggest_closed_weekdays(rows)
+        out["suggested_closed_weekdays"] = closed["suggested"]
+        out["closed_weekdays_by_store"] = closed["by_store"]
