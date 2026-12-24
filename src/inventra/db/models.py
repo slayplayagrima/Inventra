@@ -73,6 +73,8 @@ class Dataset(Base):
     column_mapping: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     gap_report: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     content_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    import_format: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    import_options: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
 
 
 class Store(Base):
@@ -103,17 +105,19 @@ class Series(Base):
     product_id: Mapped[str] = mapped_column(ForeignKey("products.id"))
     store_id: Mapped[str] = mapped_column(ForeignKey("stores.id"))
     dataset_id: Mapped[str] = mapped_column(ForeignKey("datasets.id"))
+    unit: Mapped[str] = mapped_column(String(10), server_default="piece")
 
 
 class DailySales(Base):
-    """Recorded daily unit sales and the week's price, if any."""
+    """Recorded daily sales (gross units sold, in the series' unit), returns and price."""
 
     __tablename__ = "daily_sales"
 
     series_id: Mapped[str] = mapped_column(ForeignKey("series.id"), primary_key=True)
     day: Mapped[date] = mapped_column(Date, primary_key=True)
     d_num: Mapped[int] = mapped_column(Integer)
-    units: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    units: Mapped[float | None] = mapped_column(Float, nullable=True)
+    returns_units: Mapped[float | None] = mapped_column(Float, nullable=True)
     day_status: Mapped[str] = mapped_column(String(20), server_default="observed")
     sell_price: Mapped[float | None] = mapped_column(Float, nullable=True)
     snap: Mapped[int] = mapped_column(Integer)

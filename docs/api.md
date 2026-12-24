@@ -17,7 +17,15 @@ INVENTRA_API_KEY=<a long random string> uv run inventra-api
 
 ## Workflow
 
-1. `POST /api/v1/imports/sales`: daily sales CSV plus the required `missing_day_policy`.
+1. Optional: `POST /api/v1/imports/sales/preview` with the file. It returns a suggested column
+   mapping, the date formats that fit, 20 parsed rows and any errors, and saves nothing.
+1. `POST /api/v1/imports/sales`: a sales file (CSV or `.xlsx`, daily rows or bill lines) plus
+   the required `missing_day_policy`. Optional form fields:
+   - `format` (`daily` or `lines`);
+   - `column_mapping`;
+   - `sheet`;
+   - `date_format`;
+   - `timezone`.
 2. `POST /api/v1/imports/stock`: stock counts for that dataset.
 3. `POST /api/v1/imports/calibration`: a calibration export from the Step 6 study.
 4. `POST /api/v1/jobs/forecast` with `{"dataset_id": …}`, then poll `GET /api/v1/jobs/{id}`.
@@ -29,22 +37,27 @@ Provenance: `GET /api/v1/datasets[/{id}]` (with the gap report) and `GET /api/v1
 
 ## Sales import format
 
-Long CSV with one row per store, item and date that was recorded.
+The full contract is in [data-contract.md](data-contract.md). In short:
 
-| Field | Required | Notes |
-| --- | --- | --- |
-| `date` | yes | `YYYY-MM-DD` |
-| `store_id` | yes | 1-20 characters, no `:` |
-| `item_id` | yes | 1-60 characters, no `:` |
-| `units` | yes | whole number ≥ 0 |
-| `sell_price` | no | number ≥ 0; may be blank |
-| `dept_id`, `cat_id` | no | one value per item |
-| `state_id` | no | 1-10 characters |
+- **Files:** CSV (UTF-8 or Windows-1252; comma, semicolon, tab or `|`) or `.xlsx`. Old `.xls`
+  files are refused.
+- **Formats:**
+  - `daily`: one row per store, item and recorded date (`date`, `store_id`, `item_id`,
+    `units`);
+  - `lines`: one row per bill line (`date` or `timestamp`, `store_id`, `item_id`, `units`),
+    summed into daily totals.
+- **Demand is gross units sold.** Returns (negative line quantities, an `is_return` flag, or a
+  daily `returns_units` column) are stored separately and never subtracted.
+- **Units:** an optional `unit` per item (piece, kg, g, l, ml; g and ml are converted). Pieces
+  must be whole numbers. kg and l items get forecasts but no order recommendation.
+- **Dates:** `YYYY-MM-DD` unless `date_format` says otherwise. Ambiguous dates such as
+  `03/04/2025` are refused rather than guessed.
+- **Timestamps:** a timestamp without a UTC offset, or a UTC one, needs `timezone` (for example
+  `Asia/Kolkata`).
+- **Column names:** other names can be mapped with `column_mapping`, a JSON object from field to
+  column, for example `{"units": "qty", "date": "sale_date"}`.
 
-Other column names can be mapped with `column_mapping`, a JSON object from field to column, for
-example `{"units": "qty", "date": "sale_date"}`.
-
-Duplicate (store, item, date) rows, bad dates, negative or fractional units and unknown mapping
+Duplicate daily rows, bad dates, negative or fractional pieces, unknown units and unknown mapping
 fields are rejected. The response gives the first 50 data-row numbers involved (1 = the first row
 after the header).
 
@@ -88,7 +101,12 @@ has no default. Every absent day of every store × item pair in the file is clas
   - per-store gap days;
   - the "too sparse" list;
   - the `no_history` count;
-  - whether prices were present.
+  - whether prices were present;
+  - the format and file details (type, encoding, delimiter or sheet, `date_format`,
+    `timezone`);
+  - items per unit;
+  - returns;
+  - for bill lines, line, return-line and bill counts and the day-assignment rule.
 - **Models:** Kalman LL+S7 skips missing days in its likelihood. LightGBM is refused for any
   dataset with missing days, because its lag features assume a contiguous history.
 
@@ -149,9 +167,11 @@ Exports are anchored on one recommendation run:
 - **Forecasts:** `forecasts.csv` uses that run's parent forecast run.
 - **Provenance headers:** both files carry `X-Inventra-Recommendation-Run`,
   `-Forecast-Run`, `-Calibration-Run`, `-Dataset` and `-Code-Version`.
-- **Skipped series:** the order list includes every series of the run. Series without an order
-  quantity appear with `status` "insufficient observed history" or "no stock position" and
-  empty numbers.
+- **Skipped series:** the order list includes every series of the run. Series
+  without an order quantity appear with `status` "insufficient observed history" or "no stock
+  position" and empty numbers.
+- **kg and l items:** they are listed with `status` "unit not calibrated" and no quantity. The
+  run's metrics also list them under `unit_not_calibrated`.
 - **Formula injection:** any text cell starting with `=`, `+`, `-`, `@`, tab or carriage return
   is prefixed with `'`, so spreadsheets do not execute it. Numbers are written as numbers.
 

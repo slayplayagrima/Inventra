@@ -2,15 +2,15 @@
 
 from datetime import datetime
 
-from api_support import HEADERS, Api, api, import_calibration, import_sales, sales_frame
+from api_support import HEADERS, Api, api, daily_frame, import_calibration, import_sales
 
 __all__ = ["api"]
 
 
 def test_dataset_detail_includes_the_gap_report(api: Api) -> None:
-    frame = sales_frame()
+    frame = daily_frame()
     frame = frame[
-        ~((frame["store_id"] == "S1") & (frame["item_id"] == "A") & (frame["date"] == "2024-02-01"))
+        ~((frame["store_id"] == "S1") & (frame["item_id"] == "A") & (frame["date"] == "2024-01-10"))
     ]
     dataset = import_sales(api, frame).json()["dataset_id"]
     listed = api.client.get("/api/v1/datasets", headers=HEADERS).json()

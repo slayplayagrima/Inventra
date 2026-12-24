@@ -7,7 +7,7 @@ and starts batch jobs in the background.
 ## Data flow
 
 ```text
-prepared panel (Step 1) or client CSV import ──load──► datasets / stores / products / series / daily_sales
+prepared panel (Step 1) or client import (CSV/.xlsx) ──load──► datasets / stores / products / series / daily_sales
 Step 6 study ──export──► artifacts/inventory_calibration_<hash12>.json ──import──► calibration run
 daily_sales ≤ cutoff ──Kalman LL+S7 (models.selection default)──► forecast run
                                                     (series_fits + 28-day forecasts)
@@ -72,6 +72,10 @@ forecast run + calibration run + current stock ──order-up-to policy──►
 - **Missing stock:** series without a stock position, or with fewer than `min_observed_days`
   (56) observed days after launch, get no recommendation. They are listed in the run's metrics,
   and in the order-list export with a reason.
+- **Weighed items:** series whose unit is kg or l (`series.unit`) get forecasts but no
+  recommendation, because the lead-time calibration is for unit counts. They are listed in the
+  run's metrics under `unit_not_calibrated`, and in the order-list export with `status` "unit not
+  calibrated" and no quantity.
 
 ## Missing days
 
@@ -79,6 +83,13 @@ Imported datasets can have missing days:
 
 - **Storage:** `daily_sales.units` is NULL, and `day_status` says why (`prelaunch`,
   `store_gap`, `item_gap`, `trailing_gap`; `zero_filled` marks policy zeros).
+- **Units and returns (migration 0003):**
+  - `daily_sales.units` is a float holding gross units sold, in the series' unit
+    (`series.unit`: piece, kg or l). On the M5 sample the migrated database was 0.4% larger
+    than before (SQLite stores whole floats compactly).
+  - Returns are kept in `daily_sales.returns_units` and never subtracted from demand.
+  - `datasets.import_format` and `import_options` record how the file was read.
+  - See [data-contract.md](data-contract.md).
 - **Fitting:** missing days are masked (unavailable), excluded from demand profiling, and they
   break zero runs in the stockout heuristic.
 - **Models:** LightGBM is refused for datasets with missing days.
@@ -101,10 +112,10 @@ The calibration file comes from:
 uv run python -m inventra.inventory.study --panel … --export-calibration …
 ```
 
-Schema changes go through Alembic (`src/inventra/db/migrations`, revisions 0001 and 0002). Only
+Schema changes go through Alembic (`src/inventra/db/migrations`, revisions 0001 to 0003). Only
 portable SQLAlchemy types are used. At runtime, SQLite foreign keys are enforced, with a 30 s
 lock wait. Migrations run with a plain engine, because SQLite table rebuilds need foreign keys
-off. `inventra-batch init-db` or `inventra-api` applies them.
+off. Downgrading 0003 is refused while any stored units are fractional. `inventra-batch init-db` or `inventra-api` applies them.
 
 ## Scope and limits
 

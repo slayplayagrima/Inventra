@@ -23,7 +23,7 @@ from inventra.api.routers import exports, health, imports, provenance
 from inventra.config import PipelineConfig, Settings
 from inventra.db.migrate import upgrade
 from inventra.db.session import make_engine, session_factory
-from inventra.services.ingest import ImportRejectedError
+from inventra.ingest import ImportRejectedError
 from inventra.services.jobs import JobRunner
 
 logger = logging.getLogger("inventra.api")

@@ -2,7 +2,8 @@
 
 Every export names a recommendation run; the forecast export uses that run's parent forecast
 run, so the two files always describe the same model run. Series without an order quantity
-(insufficient observed history, or no stock position) are included as rows with a reason
+(insufficient observed history, no stock position, or a unit sold by weight or volume that
+the uncertainty calibration does not cover) are included as rows with a reason
 instead of being silently left out.
 
 Cells that a spreadsheet could interpret as a formula (text starting with =, +, -, @, tab or
@@ -138,6 +139,7 @@ def order_list_csv(
     reasons = (
         ("insufficient_history", "insufficient observed history"),
         ("no_stock_position", "no stock position"),
+        ("unit_not_calibrated", "unit not calibrated"),
     )
     for key, reason in reasons:
         for series_id in run.metrics.get(key, {}).get("series", []):

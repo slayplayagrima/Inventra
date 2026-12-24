@@ -23,6 +23,18 @@ unzip m5-forecasting-accuracy.zip calendar.csv sales_train_evaluation.csv sell_p
 
 See [docs/data-card.md](../docs/data-card.md) for what each file contains.
 
+## Getting Online Retail II (test fixture source)
+
+The test fixture `tests/fixtures/online_retail_ii/lines.csv` is extracted from the UCI Online
+Retail II workbook (CC BY 4.0). You only need the workbook to rebuild or check the extract:
+
+```bash
+mkdir -p data/raw/online_retail_ii
+curl -fL -o data/raw/online_retail_ii/online_retail_ii.zip "https://archive.ics.uci.edu/static/public/502/online+retail+ii.zip"
+unzip data/raw/online_retail_ii/online_retail_ii.zip -d data/raw/online_retail_ii
+uv run python scripts/make_retail_fixture.py data/raw/online_retail_ii/online_retail_II.xlsx --check
+```
+
 ## Low-memory note (8 GB Macs)
 
 Never load the full `sales_train_evaluation.csv` or `sell_prices.csv` into pandas at once. The
