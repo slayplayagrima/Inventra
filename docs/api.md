@@ -15,6 +15,9 @@ INVENTRA_API_KEY=<a long random string> uv run inventra-api
 `INVENTRA_DATABASE_URL` picks the database (default `sqlite:///data/inventra.db`). Open
 <http://127.0.0.1:8000/docs>, click **Authorize** and enter the key.
 
+With `INVENTRA_WEB_DIST=web/dist` (after `npm run build` in `web/`), the same server also serves
+the retailer web app at `/`; see [ui.md](ui.md).
+
 ## Workflow
 
 1. Optional: `POST /api/v1/imports/sales/preview` with the file. It returns a suggested column
@@ -271,6 +274,15 @@ M5 imported through the API is a new dataset id, so it is also labelled `transfe
 though it is the same sample. That is conservative, and linking an import to its benchmark
 origin is a possible follow-up.
 
+## JSON views for the web app
+
+- `GET /api/v1/runs/{run_id}/lines`: the order list of one setting as JSON (the rows of
+  `orders.csv`, from the same function, with `warnings` as a list), plus the settings the run
+  stores. `service_level` defaults to 0.95; `lead_time_days` (grid runs) to 7.
+- `GET /api/v1/runs/{run_id}/series/{series_id}`: the series' stored lines with the full
+  breakdown, the forecast path, and the recorded sales of the last `history_days` (default 56;
+  missing days have `units` null and their `day_status`).
+
 ## Exports
 
 Exports are anchored on one recommendation run:
@@ -289,15 +301,30 @@ Exports are anchored on one recommendation run:
 
 ## Security model (demo)
 
-- **API key:** every `/api` route needs `X-API-Key`.
+- **API key:** every `/api` route needs `X-API-Key`, or the web app's session cookie.
   - The key is compared with `secrets.compare_digest`.
   - With no key configured, the API refuses all requests (503).
+- **Web sign-in:** `POST /api/v1/session` with `{"api_key": …}` sets `inventra_session`, a random
+  token (not the key) in an HttpOnly, SameSite=Strict, Secure cookie for 12 hours
+  (`INVENTRA_SESSION_HOURS`; `INVENTRA_COOKIE_SECURE=false` only for local http tests). It
+  returns a CSRF token.
+  - With the cookie, every POST or DELETE must send that token in `X-CSRF-Token` (403 otherwise).
+    GETs, including the CSV downloads, need only the cookie.
+  - `GET /api/v1/session` returns the token again; `DELETE /api/v1/session` (with the token)
+    signs out.
+  - Sessions are kept in memory: a restart signs everyone out.
+  - 10 wrong keys within 15 minutes make sign-in answer 429 until the window has passed (per
+    process; `X-API-Key` requests are not affected).
+- **Headers:** every response except `/docs`, `/redoc` and `/openapi.json` carries a strict
+  Content-Security-Policy (scripts, styles and connections from the same origin only, no inline
+  scripts, `frame-ancestors` from `INVENTRA_FRAME_ANCESTORS`, default `'self'`), plus
+  `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`.
 - **Open routes:** `/health`, `/ready` and `/docs` are open and expose no data.
 - **Upload size:** the body limit is enforced by FastAPI while the body streams in (413).
 - **Errors:** errors return a short message. Unexpected errors return "internal error" with no
   stack trace (details go to the server log).
 - **CORS:** off unless `INVENTRA_CORS_ORIGINS` lists origins.
-- **Not covered:** per-user accounts, rate limiting and audit logs. This is a single-tenant demo,
+- **Not covered:** per-user accounts, rate limiting beyond the sign-in throttle, and audit logs. This is a single-tenant demo,
   not a multi-customer service.
 
 ## Jobs: single process only

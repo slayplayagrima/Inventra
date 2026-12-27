@@ -5,8 +5,10 @@ Dockerfile also runs on Render, Fly.io, Cloud Run or a plain Docker host.
 
 ## What the container does
 
-- **Build:** the root `Dockerfile` installs the locked runtime dependencies with uv. It bakes in
-  no data, artifacts or secrets; `.dockerignore` is an allow-list.
+- **Build:** the root `Dockerfile` builds the web app in a Node stage (`npm ci`, type check,
+  Vite build) and installs the locked runtime dependencies with uv. Only the built web files go
+  into the runtime image. It bakes in no data, artifacts or secrets; `.dockerignore` is an
+  allow-list.
 - **Start:** `docker/entrypoint.sh` runs `inventra-api`, which:
   - applies the database migrations;
   - serves on `$PORT` (7860, as Spaces expect);
@@ -47,7 +49,12 @@ Dockerfile also runs on Render, Fly.io, Cloud Run or a plain Docker host.
      --calibration artifacts/inventory_calibration_<hash12>.json
    ```
 
-5. Open `https://<user>-<space>.hf.space/docs` and click **Authorize** with the key.
+5. Open `https://<user>-<space>.hf.space/` and sign in to the web app with the key, or open
+   `/docs` and click **Authorize**. Use the direct `*.hf.space` address: the Space page on
+   huggingface.co shows the app in a cross-site iframe, where the SameSite=Strict sign-in cookie
+   is not sent, and the app's CSP allows framing by itself only. To embed it anyway, set
+   `INVENTRA_FRAME_ANCESTORS` (for example `'self' https://huggingface.co`); the cookie limit
+   remains.
 
 ## Limits and notes
 
@@ -65,6 +72,8 @@ Dockerfile also runs on Render, Fly.io, Cloud Run or a plain Docker host.
   - 401 without the API key and 200 with it;
   - the demo-reset notice;
   - one sales import;
+  - the web app at `/` with its Content-Security-Policy;
+  - cookie sign-in, and 403 for a change without the CSRF token;
   - the non-root user (uid 1000);
   - the recorded build SHA.
 
