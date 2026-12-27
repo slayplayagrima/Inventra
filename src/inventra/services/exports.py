@@ -164,6 +164,21 @@ def order_list_csv(
     Grid runs: one supported (lead time, service level). Supply runs: their one service level
     (each line has its own supplier lead time, so `lead_time_days` is not used).
     """
+    records = order_list(session, run_id, lead_time_days, service_level_bp)
+    return to_csv(
+        ORDER_LIST_COLUMNS,
+        (
+            [" | ".join(r["warnings"]) if c == "warnings" else r[c] for c in ORDER_LIST_COLUMNS]
+            for r in records
+        ),
+    )
+
+
+def order_list(
+    session: Session, run_id: str, lead_time_days: int | None, service_level_bp: int
+) -> list[dict[str, Any]]:
+    """The order list as records (the `ORDER_LIST_COLUMNS`, with `warnings` as a list); the CSV
+    and the JSON view both come from it."""
     run = recommendation_run(session, run_id)
     supply = is_supply_run(run)
     every = repository.recommendations(session, run_id)
@@ -240,15 +255,17 @@ def order_list_csv(
                 None if r.days_of_cover is None else round(r.days_of_cover, 2),
                 r.calibration_status,
                 b.get("calibration_status_on_benchmark", r.calibration_status),
-                " | ".join(b.get("warnings", [])),
+                list(b.get("warnings", [])),
                 *extra,
             ]
         )
     for key, reason in REASONS:
         for series_id in run.metrics.get(key, {}).get("series", []):
             store, item = keys.get(series_id, ("", ""))
-            rows.append([store, item, series_id, reason] + [None] * (len(ORDER_LIST_COLUMNS) - 4))
-    return to_csv(ORDER_LIST_COLUMNS, rows)
+            row = [store, item, series_id, reason] + [None] * (len(ORDER_LIST_COLUMNS) - 4)
+            row[ORDER_LIST_COLUMNS.index("warnings")] = []
+            rows.append(row)
+    return [dict(zip(ORDER_LIST_COLUMNS, row, strict=True)) for row in rows]
 
 
 def purchase_orders_csv(session: Session, run_id: str) -> str:

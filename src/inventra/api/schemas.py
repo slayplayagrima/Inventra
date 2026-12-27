@@ -270,3 +270,62 @@ class ItemDetailOut(BaseModel):
         description="lines of the current snapshot (newest as_of_day) for this item"
     )
     stock_counts: list[dict[str, Any]] = Field(description="the latest count in each store")
+
+
+class SignInIn(BaseModel):
+    """Sign in to the web app with the API key."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    api_key: str = Field(min_length=1, max_length=512)
+
+
+class SessionOut(BaseModel):
+    """A web session: send `csrf_token` as X-CSRF-Token on every request that changes data."""
+
+    signed_in: bool = True
+    csrf_token: str
+    expires_at: UtcDatetime
+
+
+class PlanLineOut(BaseModel):
+    """One order-list row of a recommendation run (the same fields as orders.csv, as JSON)."""
+
+    model_config = ConfigDict(extra="allow")
+
+    series_id: str
+    store_id: str
+    item_id: str
+    status: str
+    warnings: list[str] = Field(default_factory=list)
+
+
+class PlanLinesOut(BaseModel):
+    """A recommendation run's order list for one setting."""
+
+    run_id: str
+    planner: str
+    dataset_id: str
+    service_level: float
+    lead_time_days: int | None = Field(description="grid runs only")
+    settings: list[dict[str, Any]] = Field(description="every (lead time, service level) stored")
+    lines: list[PlanLineOut]
+
+
+class SeriesDetailOut(BaseModel):
+    """One series of a recommendation run: its lines with the full breakdown, the forecast and
+    recent recorded sales (for the chart)."""
+
+    run_id: str
+    series_id: str
+    store_id: str
+    item_id: str
+    unit: str
+    item_name: str | None = None
+    lines: list[dict[str, Any]]
+    skipped_reason: str | None = None
+    forecast: list[dict[str, Any]] = Field(description="day and forecast_mean")
+    history: list[dict[str, Any]] = Field(
+        description="day, units (null when the day is missing) and day_status"
+    )
+    closed_weekdays: list[str] = Field(default_factory=list)
