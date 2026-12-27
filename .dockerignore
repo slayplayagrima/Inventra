@@ -5,5 +5,9 @@
 !README.md
 !src/
 !docker/
+!web/
+web/node_modules
+web/dist
+web/src/test
 **/__pycache__
 **/*.pyc

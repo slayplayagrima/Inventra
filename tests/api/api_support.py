@@ -31,6 +31,9 @@ API_KEY = secrets.token_urlsafe(24)
 HEADERS = {"X-API-Key": API_KEY}
 FIXTURES = Path(__file__).resolve().parents[1] / "ingest" / "fixtures"
 RETAIL = Path(__file__).resolve().parents[1] / "fixtures" / "online_retail_ii" / "lines.csv"
+RETAIL_ITEMS_FILE = RETAIL.with_name("items.csv")
+CATALOG = FIXTURES / "catalog"
+ITEM_MAPPING = json.dumps({"item_id": "StockCode", "name": "Description"})
 RETAIL_STORE = "UK_ONLINE"
 RETAIL_ITEMS = ("20725", "21212", "22386", "22993", "72760B", "82482")
 RETAIL_FORM = {
@@ -182,3 +185,27 @@ def import_calibration(api: Api, body: bytes | None = None) -> Any:
         headers=HEADERS,
         files={"file": ("calibration.json", body or calibration_bytes(), "application/json")},
     )
+
+
+def catalog_post(api: Api, kind: str, body: bytes, preview: bool = False, **form: str) -> Any:
+    path = f"/api/v1/catalog/{kind}" + ("/preview" if preview else "")
+    return api.client.post(
+        path, headers=HEADERS, files={"file": (f"{kind}.csv", body, "text/csv")}, data=form
+    )
+
+
+def load_catalog(api: Api) -> None:
+    """The retail extract plus every catalog file of tests/ingest/fixtures/catalog."""
+    assert import_retail(api).status_code == 201  # creates the store UK_ONLINE
+    steps = [
+        ("items", RETAIL_ITEMS_FILE.read_bytes(), {"column_mapping": ITEM_MAPPING}),
+        ("suppliers", (CATALOG / "suppliers.csv").read_bytes(), {}),
+        ("supplier-items", (CATALOG / "supplier_items.csv").read_bytes(), {}),
+        ("item-aliases", (CATALOG / "item_aliases.csv").read_bytes(), {}),
+        ("open-orders", (CATALOG / "open_orders.csv").read_bytes(), {"as_of_day": "2011-08-30"}),
+        ("stock-counts", (CATALOG / "stock_counts.csv").read_bytes(), {"as_of_day": "2011-08-30"}),
+    ]
+    for kind, body, form in steps:
+        response = catalog_post(api, kind, body, **form)
+        assert response.status_code == 201, (kind, response.text)
+        assert response.json()["kind"] == kind

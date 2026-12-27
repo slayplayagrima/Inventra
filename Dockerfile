@@ -1,5 +1,15 @@
-# Inventra API image: platform-neutral (reads PORT and INVENTRA_* from the environment),
-# non-root (uid 1000, as Hugging Face Spaces expects), no data baked in.
+# Inventra image: the API and the web app it serves. Platform-neutral (reads PORT and
+# INVENTRA_* from the environment), non-root (uid 1000, as Hugging Face Spaces expects), no data
+# baked in.
+
+# The web app (React + Vite + TypeScript): type-checked and built to static files.
+FROM node:22-slim AS web
+WORKDIR /web
+COPY web/package.json web/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY web/ ./
+RUN npm run build
+
 FROM python:3.12-slim AS build
 RUN pip install --no-cache-dir uv==0.11.21
 WORKDIR /app
@@ -20,12 +30,14 @@ RUN apt-get update \
 WORKDIR /app
 COPY --from=build --chown=app:app /app/.venv /app/.venv
 COPY --chown=app:app docker/entrypoint.sh /app/entrypoint.sh
+COPY --from=web --chown=app:app /web/dist /app/web
 ARG INVENTRA_BUILD_SHA=unknown
 ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \
     PORT=7860 \
     INVENTRA_BUILD_SHA=${INVENTRA_BUILD_SHA} \
-    INVENTRA_DATABASE_URL=sqlite:////app/var/inventra.db
+    INVENTRA_DATABASE_URL=sqlite:////app/var/inventra.db \
+    INVENTRA_WEB_DIST=/app/web
 USER app
 EXPOSE 7860
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s \

@@ -17,7 +17,7 @@ DeepAR) under rolling-origin backtests, then turns calibrated forecasts into reo
 | 5 | LightGBM and leakage-safe features (retained for smooth series only; [results](docs/results/lightgbm.md)) | Implemented, tested locally |
 | 6 | DeepAR (optional) | Planned |
 | 7 | Inventory optimisation (lead-time calibration, order-up-to policy, SIMULATED replay; [results](docs/results/inventory.md); windows W = 7 to 35 with held-out checks, [results](docs/results/calibration-windows.md)) | Implemented, tested locally |
-| 8 | Full-stack application (7a: database and batch serving, [docs](docs/serving.md); 7b-lite: import/export API, [docs](docs/api.md); UI planned) | In progress |
+| 8 | Full-stack application (7a: database and batch serving, [docs](docs/serving.md); 7b-lite: import/export API, [docs](docs/api.md); retailer web app in React + Vite + TypeScript, served by the API, [docs](docs/ui.md)) | Implemented, tested locally |
 | 9 | Visual stock-taking (SAM 3) | Planned |
 | 10 | Invoice extraction | Planned |
 | 11 | Deployment (container and private Hugging Face Space guide written, [deploy/huggingface](deploy/huggingface/README.md); not deployed) | Planned |

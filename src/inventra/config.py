@@ -34,6 +34,11 @@ class Settings(BaseSettings):
     closure_day_allowance: int = Field(default=7, ge=0)
     max_missing_share: float = Field(default=0.20, ge=0.0, le=1.0)
     min_observed_days: int = Field(default=56, ge=1)
+    # web app: where the built single-page app is (none: the API only), sign-in cookie and CSP
+    web_dist: Path | None = None
+    session_hours: float = Field(default=12.0, gt=0.0, le=24 * 7)
+    cookie_secure: bool = True
+    frame_ancestors: str = "'self'"
 
     @field_validator("log_level")
     @classmethod
