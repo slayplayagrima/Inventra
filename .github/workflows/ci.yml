@@ -126,8 +126,15 @@ jobs:
           # The web app is served with a strict CSP, and its client routes reload.
           curl -fsS "$BASE_URL/" | grep -q '<div id="root">' \
             || { echo "FAIL: web app not served at /"; exit 1; }
-          curl -fsSI "$BASE_URL/plans" | grep -qi "content-security-policy: default-src 'self'" \
-            || { echo "FAIL: CSP missing on the web app"; exit 1; }
+          # HEAD on a client route: first the status, then the header (separate failures).
+          HEADERS="$(curl -sSI -o /dev/null -D - -w '%{http_code}' "$BASE_URL/plans" || true)"
+          HEAD_STATUS="$(printf '%s' "$HEADERS" | tail -n 1)"
+          case "$HEAD_STATUS" in
+            2??) echo "ok: HEAD /plans -> $HEAD_STATUS" ;;
+            *) echo "FAIL: HEAD /plans returned $HEAD_STATUS, expected 2xx"; exit 1 ;;
+          esac
+          printf '%s' "$HEADERS" | grep -qi "^content-security-policy: default-src 'self'" \
+            || { echo "FAIL: HEAD /plans returned $HEAD_STATUS without the CSP header"; exit 1; }
           echo "ok: web app served with CSP"
           # Cookie sign-in: the session works for reads, and a change without CSRF is refused.
           curl -fsS -c jar.txt -H "Content-Type: application/json" \

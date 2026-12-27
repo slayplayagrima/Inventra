@@ -86,6 +86,13 @@ def test_the_built_web_app_is_served_with_client_routes(tmp_path: Path) -> None:
         page = api.client.get(path)
         assert page.status_code == 200 and "id=root" in page.text
         assert page.headers["cache-control"] == "no-cache"
+    # HEAD works too (curl -I, link checkers), with the same headers and no body
+    for path in ("/", "/plans"):
+        head = api.client.head(path)
+        assert head.status_code == 200 and head.content == b"", path
+        assert "default-src 'self'" in head.headers["content-security-policy"]
+        assert head.headers["cache-control"] == "no-cache"
+    assert api.client.head("/assets/app-1a2b.js").status_code == 200
     asset = api.client.get("/assets/app-1a2b.js")
     assert asset.status_code == 200 and "immutable" in asset.headers["cache-control"]
     assert api.client.get("/api/v1/nope").status_code == 404

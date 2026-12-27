@@ -156,7 +156,7 @@ def _serve_web_app(app: FastAPI, dist: Path) -> None:
     if (dist / "assets").is_dir():
         app.mount("/assets", _ImmutableStatic(directory=dist / "assets"), name="assets")
 
-    @app.get("/{path:path}", include_in_schema=False)
+    @app.api_route("/{path:path}", methods=["GET", "HEAD"], include_in_schema=False)
     def _web_app(path: str) -> Response:
         if path.startswith(NOT_THE_WEB_APP):
             return JSONResponse(
