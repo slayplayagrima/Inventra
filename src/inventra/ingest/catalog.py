@@ -8,7 +8,10 @@ state, calls them and writes the rows.
 **Items:** `item_id` and `name` are required; `unit` (piece, kg or l; default piece), `dept_id`,
 `cat_id` and `status` (active or discontinued) are optional. Supply quantities (pack sizes,
 MOQs, orders, counts) are in the item's unit, so grams and millilitres are refused here rather
-than converted: write kg or l.
+than converted: write kg or l. `min_stock` and `max_stock` are an optional rule of the shop's
+own, used only for items without a forecast-based quantity (mode M0): both or neither, with
+0 <= min_stock <= max_stock and max_stock > 0. A file without these columns leaves stored values
+unchanged.
 
 **Aliases:** `alias_code` stands for `item_id` (reason renamed, merged, supplier_code or other).
 An alias always points at a catalog item, never at another alias, and is never itself a live
@@ -28,6 +31,7 @@ from inventra.ingest.common import (
     ImportRejectedError,
     bad_rows,
     check_ids,
+    parse_non_negative,
     sample,
 )
 from inventra.ingest.readers import read_table
@@ -135,6 +139,33 @@ def optional_text(frame: pd.DataFrame, name: str) -> pd.Series:
     return values.where(values != "", None)
 
 
+def _min_max(frame: pd.DataFrame) -> list[tuple[float | None, float | None]] | None:
+    """The optional (min_stock, max_stock) per row; None when the file has neither column."""
+    if "min_stock" not in frame and "max_stock" not in frame:
+        return None
+    empty = pd.Series("", index=frame.index)
+    low_text = frame.get("min_stock", empty)
+    high_text = frame.get("max_stock", empty)
+    one_only = (low_text == "") != (high_text == "")
+    if one_only.any():
+        raise ImportRejectedError(
+            "min_stock and max_stock go together: give both or neither",
+            {"rows": bad_rows(one_only)},
+        )
+    given = low_text != ""
+    low = parse_non_negative(low_text.where(given, "0"), "min_stock", integer=False)
+    high = parse_non_negative(high_text.where(given, "0"), "max_stock", integer=False)
+    bad = given & ((low > high) | (high <= 0))
+    if bad.any():
+        raise ImportRejectedError(
+            "max_stock must be above 0 and at least min_stock", {"rows": bad_rows(bad)}
+        )
+    return [
+        (float(lo), float(hi)) if g else (None, None)
+        for g, lo, hi in zip(given, low, high, strict=True)
+    ]
+
+
 def parse_items(
     raw: bytes,
     *,
@@ -203,10 +234,15 @@ def parse_items(
             frame["item_id"], frame["name"], unit, dept, cat, status, strict=True
         )
     ]
+    rules = _min_max(frame)
+    if rules is not None:
+        for row, (low, high) in zip(rows, rules, strict=True):
+            row["min_stock"], row["max_stock"] = low, high
     report = {
         "n_rows": len(rows),
         "items_by_unit": {str(k): int(v) for k, v in unit.value_counts().items()},
         "n_discontinued": int((status == "discontinued").sum()),
+        "n_with_min_max": 0 if rules is None else sum(h is not None for _, h in rules),
     }
     return CatalogRows("items", rows, report, file_sha256(raw), mapping)
 

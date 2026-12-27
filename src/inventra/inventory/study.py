@@ -510,11 +510,22 @@ def _comparisons(blocks: pd.DataFrame, n_boot: int, seed: int) -> pd.DataFrame:
 # --- orchestration -------------------------------------------------------------------------
 
 
-def run_study(
-    panel: pd.DataFrame, config: PipelineConfig, n_boot: int = 2000, seed: int = 42
-) -> InventoryStudy:
-    """Run the pre-declared protocol."""
-    timings: dict[str, float] = {}
+@dataclass(frozen=True)
+class Backtests:
+    """The study's forecasts per fold, with the recorded sales and stockout flags per day."""
+
+    tune_paths: dict[str, list[lt.FoldPaths]]
+    test_paths: dict[str, list[lt.FoldPaths]]
+    sales: pd.DataFrame
+    stockout: pd.DataFrame
+    first_test: int
+    last_day: int
+    kalman: KalmanForecaster
+    seconds: float
+
+
+def backtests(panel: pd.DataFrame, config: PipelineConfig) -> Backtests:
+    """Backtest Kalman LL+S7 and SBA (tuned per segment) on the tuning and test folds."""
     selection = ModelSelection()
     folds = make_folds(int(panel["d_num"].max()))
     tune_folds = [f for f in folds if f.kind == "tune"]
@@ -523,7 +534,6 @@ def run_study(
         raise ValueError("the study needs tuning folds; the panel is too short")
     first_test = test_folds[0].cutoff_day
     fold_kinds = {f.name: (f.kind, f.cutoff_day) for f in folds}
-
     start = time.perf_counter()
     sba_params = intermittent.tune(panel, config, "sba", tune_folds).params
     kalman = build_forecaster(selection.default)
@@ -531,14 +541,32 @@ def run_study(
     sba = build_forecaster("sba", params=sba_params)
     tune_run = run_backtest(panel, [kalman, sba], config, folds=tune_folds, quantiles=())
     test_run = run_backtest(panel, [kalman, sba], config, folds=test_folds, quantiles=ALPHAS)
-    timings["forecast backtests, tuning + test folds (s)"] = time.perf_counter() - start
+    seconds = time.perf_counter() - start
+    return Backtests(
+        tune_paths={m: lt.fold_paths(tune_run.predictions, m, fold_kinds) for m in MODELS},
+        test_paths={m: lt.fold_paths(test_run.predictions, m, fold_kinds, ALPHAS) for m in MODELS},
+        sales=_matrix(panel, "sales"),
+        stockout=_matrix(panel, "is_probable_stockout").astype(bool),
+        first_test=first_test,
+        last_day=int(panel["d_num"].max()),
+        kalman=kalman,
+        seconds=seconds,
+    )
+
+
+def run_study(
+    panel: pd.DataFrame, config: PipelineConfig, n_boot: int = 2000, seed: int = 42
+) -> InventoryStudy:
+    """Run the pre-declared protocol."""
+    timings: dict[str, float] = {}
+    selection = ModelSelection()
+    bt = backtests(panel, config)
+    timings["forecast backtests, tuning + test folds (s)"] = bt.seconds
 
     start = time.perf_counter()
-    sales = _matrix(panel, "sales")
-    stockout = _matrix(panel, "is_probable_stockout").astype(bool)
-    last_day = int(panel["d_num"].max())
-    tune_paths = {m: lt.fold_paths(tune_run.predictions, m, fold_kinds) for m in MODELS}
-    test_paths = {m: lt.fold_paths(test_run.predictions, m, fold_kinds, ALPHAS) for m in MODELS}
+    sales, stockout, kalman = bt.sales, bt.stockout, bt.kalman
+    first_test, last_day = bt.first_test, bt.last_day
+    tune_paths, test_paths = bt.tune_paths, bt.test_paths
     windows = sorted({*LEADS, *(lead + REVIEW for lead in LEADS)})
     tune_windows = pd.concat(
         [

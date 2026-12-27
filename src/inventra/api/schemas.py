@@ -145,6 +145,40 @@ class ForecastJobIn(BaseModel):
         lt=1.0,
         description="supply planner only; must be a service level of the calibration run",
     )
+    validation_run_id: str | None = Field(
+        default=None,
+        description="supply planner only; defaults to the dataset's newest validation run, "
+        "whose validated cells give mode M2",
+    )
+    monitoring_run_id: str | None = Field(
+        default=None,
+        description="supply planner only; defaults to the dataset's newest monitoring run, "
+        "whose demoted cells stay out of M2",
+    )
+
+
+class ValidationJobIn(BaseModel):
+    """Validate the served model's lead-time uncertainty on one dataset's own history."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    dataset_id: str = Field(min_length=1, max_length=64)
+
+
+class MonitoringJobIn(BaseModel):
+    """Score earlier supply-planner lines against a dataset with newer sales."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    dataset_id: str = Field(
+        min_length=1, max_length=64, description="the dataset with the newer sales"
+    )
+    recommendation_run_ids: list[str] | None = Field(
+        default=None,
+        max_length=200,
+        description="supply-planner runs to score; defaults to every one made before the "
+        "dataset's last sales day",
+    )
 
 
 class JobOut(BaseModel):
@@ -199,6 +233,8 @@ class CatalogItemOut(BaseModel):
     dept_id: str | None = None
     cat_id: str | None = None
     status: str
+    min_stock: float | None = None
+    max_stock: float | None = None
     updated_at: UtcDatetime
 
 

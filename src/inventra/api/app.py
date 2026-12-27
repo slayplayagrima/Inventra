@@ -41,7 +41,10 @@ Workflow: import sales (`missing_day_policy` is required) → import stock count
 calibration export → start a forecast job → download the order list and forecasts.
 
 Catalog and supply files (items, SKU aliases, suppliers, supply terms, open orders and dated
-stock counts) are stored under /api/v1/catalog. Order quantities do not use them yet.
+stock counts) are stored under /api/v1/catalog; the supply planner (`planner: "supply"`)
+uses them. Each supply line has a mode: M0 (the item's own min/max rule), M1 (provisional
+uncertainty) or M2 (validated on this dataset by a validation job), and lines whose stock count
+is missing, old or inconsistent say "count this item" instead of giving a quantity.
 """
 
 

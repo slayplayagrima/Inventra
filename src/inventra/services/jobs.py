@@ -1,4 +1,4 @@
-"""Background forecast + recommendation jobs for the API.
+"""Background jobs for the API: forecast + recommendation, validation and monitoring.
 
 One job at a time per **process**: a `threading.Lock` guards the pipeline, and a second request
 while a job runs is refused (the API answers 409). The job registry lives in memory, so it is
@@ -19,7 +19,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from inventra.config import PipelineConfig
 from inventra.db import repository
-from inventra.services import batch
+from inventra.services import batch, monitoring, validation
 
 JobStatus = Literal["running", "succeeded", "failed"]
 MAX_JOBS_KEPT = 200
@@ -54,6 +54,24 @@ class PipelineRequest:
     seed_demo_stock: bool = False
     planner: Literal["grid", "supply"] = "grid"
     service_level: float = 0.95
+    validation_run_id: str | None = None
+    monitoring_run_id: str | None = None
+
+
+@dataclass(frozen=True)
+class ValidationRequest:
+    """Validate the served model's window uncertainty on one dataset's own history."""
+
+    dataset_id: str
+    min_observed_days: int = batch.MIN_OBSERVED_DAYS
+
+
+@dataclass(frozen=True)
+class MonitoringRequest:
+    """Score earlier supply-planner lines on a dataset with newer sales."""
+
+    dataset_id: str
+    recommendation_run_ids: list[str] | None = None
 
 
 class JobRunner:
@@ -81,15 +99,26 @@ class JobRunner:
             thread.join(timeout)
         return self._jobs.get(job_id)
 
-    def submit(self, request: PipelineRequest) -> Job:
-        """Start a forecast + recommendation job, or raise `JobBusyError`."""
+    def submit(self, request: PipelineRequest | ValidationRequest | MonitoringRequest) -> Job:
+        """Start a job in the background, or raise `JobBusyError` while another one runs."""
         if not self._lock.acquire(blocking=False):
-            raise JobBusyError("another forecast job is running; try again when it finishes")
-        job = Job(id=str(uuid.uuid4()), kind="forecast+recommend", dataset_id=request.dataset_id)
+            raise JobBusyError("another job is running; try again when it finishes")
+        work: Callable[[], None]
+        if isinstance(request, ValidationRequest):
+            kind = "validation"
+        elif isinstance(request, MonitoringRequest):
+            kind = "monitoring"
+        else:
+            kind = "forecast+recommend"
+        job = Job(id=str(uuid.uuid4()), kind=kind, dataset_id=request.dataset_id)
+        if isinstance(request, ValidationRequest):
+            work = lambda: self._validation(request, job)  # noqa: E731
+        elif isinstance(request, MonitoringRequest):
+            work = lambda: self._monitoring(request, job)  # noqa: E731
+        else:
+            work = lambda: self._pipeline(request, job)  # noqa: E731
         self._remember(job)
-        thread = threading.Thread(
-            target=self._run, args=(job, lambda: self._pipeline(request, job)), daemon=True
-        )
+        thread = threading.Thread(target=self._run, args=(job, work), daemon=True)
         self._threads[job.id] = thread
         try:
             thread.start()
@@ -127,6 +156,16 @@ class JobRunner:
         job.result["forecast_run_id"] = forecast_run
         if request.seed_demo_stock:
             job.result["demo_stock_rows"] = batch.seed_demo_stock(self.factory, request.dataset_id)
+        validation_run_id = request.validation_run_id
+        monitoring_run_id = request.monitoring_run_id
+        if request.planner == "supply":
+            with self.factory() as session:
+                if validation_run_id is None:
+                    latest = repository.latest_run(session, "validation", request.dataset_id)
+                    validation_run_id = None if latest is None else latest.id
+                if monitoring_run_id is None:
+                    latest = repository.latest_run(session, "monitoring", request.dataset_id)
+                    monitoring_run_id = None if latest is None else latest.id
         job.result["recommendation_run_id"] = batch.run_recommendations(
             self.factory,
             forecast_run,
@@ -135,5 +174,20 @@ class JobRunner:
             min_observed_days=request.min_observed_days,
             planner=request.planner,
             service_level=request.service_level,
+            validation_run_id=validation_run_id,
+            monitoring_run_id=monitoring_run_id,
         )
         job.result["calibration_run_id"] = calibration_run_id
+        if request.planner == "supply":
+            job.result["validation_run_id"] = validation_run_id
+            job.result["monitoring_run_id"] = monitoring_run_id
+
+    def _validation(self, request: ValidationRequest, job: Job) -> None:
+        job.result["validation_run_id"] = validation.run_validation(
+            self.factory, request.dataset_id, self.config, request.min_observed_days
+        )
+
+    def _monitoring(self, request: MonitoringRequest, job: Job) -> None:
+        job.result["monitoring_run_id"] = monitoring.run_monitoring(
+            self.factory, request.dataset_id, request.recommendation_run_ids
+        )

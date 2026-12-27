@@ -52,7 +52,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, Mapper, mapped_column
 
-RUN_KINDS = ("forecast", "calibration", "recommendation")
+RUN_KINDS = ("forecast", "calibration", "recommendation", "validation", "monitoring")
 DAY_STATUSES = (
     "observed",
     "zero_filled",
@@ -67,6 +67,9 @@ STOCK_SOURCES = ("demo-simulated", "manual", "import", "vision-confirmed", "invo
 DATASET_ORIGINS = ("benchmark", "import", "calibration-reference")
 RUN_STATUSES = ("succeeded", "failed")
 CALIBRATION_STATUSES = ("validated", "not_validated", "not_checked")
+CALIBRATION_KINDS = ("anchor", "interpolated")
+MODES = ("M0", "M1", "M2")
+STOCK_CHECKS = ("ok", "no_real_count", "stale_count", "count_mismatch")
 
 
 class Base(DeclarativeBase):
@@ -246,6 +249,11 @@ class CalibrationEntry(Base):
     overall_coverage: Mapped[float | None] = mapped_column(Float, nullable=True)
     segment_coverage: Mapped[float | None] = mapped_column(Float, nullable=True)
     n_calibration_windows: Mapped[int] = mapped_column(Integer)
+    # W = L + R; "anchor" entries were calibrated, "interpolated" ones are linear in W between
+    # two anchors (see inventory.windows)
+    window_days: Mapped[int] = mapped_column(Integer)
+    kind: Mapped[str] = mapped_column(String(20), server_default="anchor")
+    n_origins: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
 
 class InventorySnapshot(Base):
@@ -281,7 +289,9 @@ class Recommendation(Base):
     inventory_snapshot_id: Mapped[int | None] = mapped_column(
         ForeignKey("inventory_snapshots.id"), nullable=True
     )
-    calibration_entry_id: Mapped[int] = mapped_column(ForeignKey("calibration_entries.id"))
+    calibration_entry_id: Mapped[int | None] = mapped_column(
+        ForeignKey("calibration_entries.id"), nullable=True
+    )
     review_days: Mapped[int] = mapped_column(Integer)
     case_pack: Mapped[int] = mapped_column(Integer)
     segment: Mapped[str] = mapped_column(String(20))
@@ -307,6 +317,10 @@ class Recommendation(Base):
     open_orders_import_id: Mapped[str | None] = mapped_column(
         ForeignKey("catalog_imports.id"), nullable=True
     )
+    # supply planner only: M0 rule-based, M1 provisional, M2 validated on this dataset; and
+    # whether the stock position can be trusted ("ok") or the item should be counted first
+    mode: Mapped[str | None] = mapped_column(String(4), nullable=True)
+    stock_check: Mapped[str | None] = mapped_column(String(20), nullable=True)
 
 
 ITEM_STATUSES = ("active", "discontinued")
@@ -346,6 +360,10 @@ class CatalogItem(Base):
     dept_id: Mapped[str | None] = mapped_column(String(40), nullable=True)
     cat_id: Mapped[str | None] = mapped_column(String(40), nullable=True)
     status: Mapped[str] = mapped_column(String(20), server_default="active")
+    # optional shop rule for items without a forecast-based quantity (mode M0): order up to
+    # max_stock when the stock position is at or below min_stock
+    min_stock: Mapped[float | None] = mapped_column(Float, nullable=True)
+    max_stock: Mapped[float | None] = mapped_column(Float, nullable=True)
     import_id: Mapped[str] = mapped_column(ForeignKey("catalog_imports.id"))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 

@@ -26,6 +26,13 @@ For one store x item with a chosen supplier:
    at least the MOQ, then rounded up to whole packs. Each step is kept.
 7. **Minimum order value:** per supplier and store, the order total is compared with the
    supplier's minimum; a shortfall is reported, and quantities are never topped up.
+8. **Stock check** (`check_stock`): a count that disagrees with the previous count minus sales
+   plus receipts by more than 20% and 3 units withholds the quantity ("count this item"); demo
+   stock or a count more than 14 days old only adds the warning "stock unverified".
+9. **Rule-based lines (mode M0):** when there is no forecast-based quantity (too little
+   history, a unit the calibration does not cover, a window beyond calibration), an item with
+   the shop's own min/max stock orders up to max once the position is at or below min
+   (`min_max_need`).
 """
 
 import itertools
@@ -91,6 +98,7 @@ class UncertaintyCell:
     error_quantile: float
     status: str
     segment: str
+    kind: str = "anchor"
 
 
 @dataclass(frozen=True)
@@ -105,6 +113,8 @@ class Uncertainty:
         """How the safety stock was obtained, for the line's breakdown and warnings."""
         if self.borrowed:
             return f"uncertainty borrowed from W={self.cell.window}, not validated"
+        if self.cell.kind == "interpolated":
+            return f"interpolated for W={self.cell.window} between calibrated windows"
         return f"calibrated for W={self.cell.window}"
 
 
@@ -169,6 +179,82 @@ def roll_forward(
         days,
         source,
     )
+
+
+STOCK_MAX_AGE_DAYS = 14
+MISMATCH_UNITS = 3.0
+MISMATCH_SHARE = 0.20
+
+
+@dataclass(frozen=True)
+class StockCheck:
+    """Whether the stock position can be used for an order quantity."""
+
+    status: str
+    detail: str | None = None
+
+    @property
+    def ok(self) -> bool:
+        """The position passed every check."""
+        return self.status == "ok"
+
+    @property
+    def withholds(self) -> bool:
+        """Only a count that disagrees with the previous one withholds the quantity."""
+        return self.status == "count_mismatch"
+
+    def warning(self) -> str | None:
+        """ "count this item: …" (quantity withheld) or "stock unverified: …" (quantity kept)."""
+        if self.ok:
+            return None
+        prefix = "count this item" if self.withholds else "stock unverified"
+        return f"{prefix}: {self.detail}"
+
+
+def check_stock(
+    is_real: bool,
+    counted_on: date,
+    last_sales_day: date,
+    previous: tuple[float, date] | None = None,
+    latest_count: float | None = None,
+    sold_between: float = 0.0,
+    received_between: float = 0.0,
+) -> StockCheck:
+    """Can the stock position be trusted?
+
+    - **count_mismatch** (quantity withheld, "count this item"): the latest count differs from
+      the previous count minus the sales recorded between them plus the quantity received
+      between them by more than 3 units and more than 20% of that expected stock.
+    - **no_real_count** (warning "stock unverified", quantity kept): the position is demo stock.
+    - **stale_count** (warning "stock unverified", quantity kept): the count is more than 14
+      days older than the last sales day.
+    """
+    if previous is not None and latest_count is not None:
+        before, before_day = previous
+        expected = max(before - sold_between + received_between, 0.0)
+        gap = abs(latest_count - expected)
+        if gap > MISMATCH_UNITS and gap > MISMATCH_SHARE * max(expected, 1.0):
+            return StockCheck(
+                "count_mismatch",
+                f"the count of {before_day} ({before:g}) minus {sold_between:g} sold plus "
+                f"{received_between:g} received since gives {expected:g}, but "
+                f"{latest_count:g} were counted on {counted_on}",
+            )
+    if not is_real:
+        return StockCheck("no_real_count", "the stock is demo-simulated, not a real count")
+    age = (last_sales_day - counted_on).days
+    if age > STOCK_MAX_AGE_DAYS:
+        return StockCheck(
+            "stale_count",
+            f"the count of {counted_on} is {age} days old (more than {STOCK_MAX_AGE_DAYS})",
+        )
+    return StockCheck("ok")
+
+
+def min_max_need(position: float, min_stock: float, max_stock: float) -> float:
+    """The shop's own rule (mode M0): order up to max_stock once the position is at or below
+    min_stock, else nothing."""
+    return max(max_stock - position, 0.0) if position <= min_stock else 0.0
 
 
 @dataclass(frozen=True)

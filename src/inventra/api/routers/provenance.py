@@ -6,9 +6,22 @@ from fastapi import APIRouter, HTTPException, Query, status
 from sqlalchemy import select
 
 from inventra.api.deps import RunnerDep, SessionDep, SettingsDep
-from inventra.api.schemas import DatasetDetail, DatasetOut, ForecastJobIn, JobOut, RunOut
+from inventra.api.schemas import (
+    DatasetDetail,
+    DatasetOut,
+    ForecastJobIn,
+    JobOut,
+    MonitoringJobIn,
+    RunOut,
+    ValidationJobIn,
+)
 from inventra.db.models import Dataset, ModelRun
-from inventra.services.jobs import JobBusyError, PipelineRequest
+from inventra.services.jobs import (
+    JobBusyError,
+    MonitoringRequest,
+    PipelineRequest,
+    ValidationRequest,
+)
 
 router = APIRouter(prefix="/api/v1", tags=["provenance"])
 
@@ -32,7 +45,8 @@ def get_dataset(dataset_id: str, session: SessionDep) -> DatasetDetail:
 @router.get("/runs")
 def list_runs(
     session: SessionDep,
-    kind: Literal["forecast", "calibration", "recommendation"] | None = None,
+    kind: Literal["forecast", "calibration", "recommendation", "validation", "monitoring"]
+    | None = None,
     dataset_id: str | None = None,
     limit: Annotated[int, Query(ge=1, le=500)] = 50,
 ) -> list[RunOut]:
@@ -71,9 +85,44 @@ def start_forecast_job(
                 seed_demo_stock=body.seed_demo_stock,
                 planner=body.planner,
                 service_level=body.service_level,
+                validation_run_id=body.validation_run_id,
+                monitoring_run_id=body.monitoring_run_id,
                 min_observed_days=settings.min_observed_days,
             )
         )
+    except JobBusyError as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+    return JobOut.model_validate(job)
+
+
+def _loaded(session: SessionDep, dataset_id: str) -> None:
+    dataset = session.get(Dataset, dataset_id)
+    if dataset is None or dataset.n_series == 0:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "no loaded dataset with that id")
+
+
+@router.post("/jobs/validation", status_code=status.HTTP_202_ACCEPTED)
+def start_validation_job(
+    body: ValidationJobIn, session: SessionDep, runner: RunnerDep, settings: SettingsDep
+) -> JobOut:
+    """Check the served model's window uncertainty on the dataset's own history (rolling weekly
+    origins, gates for mode M2) in the background."""
+    _loaded(session, body.dataset_id)
+    try:
+        job = runner.submit(
+            ValidationRequest(body.dataset_id, min_observed_days=settings.min_observed_days)
+        )
+    except JobBusyError as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+    return JobOut.model_validate(job)
+
+
+@router.post("/jobs/monitoring", status_code=status.HTTP_202_ACCEPTED)
+def start_monitoring_job(body: MonitoringJobIn, session: SessionDep, runner: RunnerDep) -> JobOut:
+    """Score earlier supply-planner lines against the dataset's newer sales in the background."""
+    _loaded(session, body.dataset_id)
+    try:
+        job = runner.submit(MonitoringRequest(body.dataset_id, body.recommendation_run_ids))
     except JobBusyError as exc:
         raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
     return JobOut.model_validate(job)
