@@ -20,7 +20,10 @@ STOCK_REQUIRED = ("store_id", "item_id", "on_hand")
 STOCK_OPTIONAL = ("on_order", "as_of_day")
 # Catalog and supply files: kind -> (required fields, optional fields)
 CATALOG_FIELDS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
-    "items": (("item_id", "name"), ("unit", "dept_id", "cat_id", "status")),
+    "items": (
+        ("item_id", "name"),
+        ("unit", "dept_id", "cat_id", "status", "min_stock", "max_stock"),
+    ),
     "item-aliases": (("alias_code", "item_id"), ("reason", "note")),
     "suppliers": (
         ("supplier_id", "name"),

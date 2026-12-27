@@ -28,6 +28,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
@@ -35,6 +36,7 @@ from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
+from numpy.typing import NDArray
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import insert, select
 from sqlalchemy.orm import Session, sessionmaker
@@ -66,9 +68,14 @@ from inventra.evaluation.segments import segments_at_cutoff
 from inventra.evaluation.splits import Fold
 from inventra.ingest.sales import WEEKDAYS
 from inventra.inventory import planner
-from inventra.inventory.planner import UncertaintyCell
+from inventra.inventory.planner import (
+    MISMATCH_SHARE,
+    MISMATCH_UNITS,
+    STOCK_MAX_AGE_DAYS,
+    UncertaintyCell,
+)
 from inventra.inventory.policy import ASSUMPTIONS, recommend
-from inventra.models.kalman import forecast_moments, make_kalman
+from inventra.models.kalman import Fit, forecast_moments, make_kalman
 from inventra.models.selection import ModelSelection
 from inventra.services import catalog
 
@@ -438,7 +445,10 @@ def has_missing_days(session: Session, dataset_id: str) -> bool:
 
 
 class CalibrationRecord(BaseModel):
-    """One calibration entry as exported by the Step 6 study."""
+    """One calibration entry: format 1 (the Step 6 study) or format 2 (`inventory.windows`).
+
+    Format-1 entries have no `window_days` (it is L + R) and are anchors.
+    """
 
     model_config = ConfigDict(extra="ignore")
 
@@ -452,6 +462,14 @@ class CalibrationRecord(BaseModel):
     overall_coverage: float | None = None
     segment_coverage: float | None = None
     n_calibration_windows: int = Field(ge=0)
+    window_days: int | None = Field(default=None, ge=1, le=730)
+    kind: Literal["anchor", "interpolated"] = "anchor"
+    n_origins: int | None = Field(default=None, ge=0)
+
+    @property
+    def window(self) -> int:
+        """W = L + R."""
+        return self.lead_time_days + self.review_days
 
 
 class CalibrationPayload(BaseModel):
@@ -459,6 +477,7 @@ class CalibrationPayload(BaseModel):
 
     model_config = ConfigDict(extra="ignore")
 
+    format_version: Literal[1, 2] = 1
     dataset_hash: str = Field(min_length=1, max_length=64)
     source: str | None = None
     rule: dict[str, Any] | None = None
@@ -518,9 +537,12 @@ def import_calibration_bytes(
         }
         if len(keys) != len(payload.entries):
             raise ValueError("calibration export has duplicate (model, segment, L, alpha) entries")
+        if any(e.window_days not in (None, e.window) for e in payload.entries):
+            raise ValueError("calibration export has window_days that differ from L + R")
         models = sorted({e.model for e in payload.entries})
         config = {
             **state["config"],
+            "format_version": payload.format_version,
             "source": payload.source,
             "rule": payload.rule,
             "libraries": library_versions(),
@@ -551,6 +573,10 @@ def import_calibration_bytes(
                     config=config,
                     metrics={
                         "n_entries": len(payload.entries),
+                        "kind_counts": {
+                            k: sum(e.kind == k for e in payload.entries)
+                            for k in ("anchor", "interpolated")
+                        },
                         "status_counts": {
                             s: sum(e.status == s for e in payload.entries)
                             for s in CALIBRATION_STATUSES
@@ -577,6 +603,9 @@ def import_calibration_bytes(
                         "overall_coverage": e.overall_coverage,
                         "segment_coverage": e.segment_coverage,
                         "n_calibration_windows": e.n_calibration_windows,
+                        "window_days": e.window,
+                        "kind": e.kind,
+                        "n_origins": e.n_origins,
                     }
                     for e in payload.entries
                 ],
@@ -594,6 +623,61 @@ def _observed_days_after_launch(panel: pd.DataFrame) -> pd.Series:
     sales = ordered["sales"].astype("float64")
     launched = (sales.fillna(0) > 0).astype(np.int64).groupby(ids).cumsum() > 0
     return (launched & sales.notna()).groupby(ids).sum().astype(int)
+
+
+@dataclass(frozen=True)
+class ServedFit:
+    """The served model fitted on a panel, and its 28-day point forecasts from the panel's end."""
+
+    model: Fit
+    masks: FoldMasks
+    point: NDArray[np.float64]
+    segments: pd.DataFrame
+    observed_days: pd.Series
+    days: list[date]
+    last_day: date
+    closed_h: NDArray[np.bool_]
+    unpriced: bool
+
+
+def fit_served_model(
+    panel: pd.DataFrame, config: PipelineConfig, closed_days: tuple[int, ...], name: str
+) -> ServedFit:
+    """Fit Kalman LL+S7 on every day of `panel` exactly as the forecast job does.
+
+    Masked days (missing, probable stockout, unpriced when the dataset has prices) are skipped
+    in fitting; forecasts are clipped at 0 and are 0 on the declared closing weekdays.
+    """
+    last_day = pd.Timestamp(panel["date"].max()).date()
+    cutoff_num = int(panel["d_num"].max())
+    fold = Fold("serve", "test", cutoff_num)
+    flags = training_flags(panel, fold, config)
+    unavailable = flags["is_unavailable"].to_numpy(dtype=bool)
+    unpriced = bool(panel["sell_price"].isna().all())
+    if unpriced:
+        # No prices in the dataset: "unpriced" says nothing about availability here.
+        unavailable = (
+            flags["is_prelaunch"].to_numpy(dtype=bool)
+            | flags["is_probable_stockout"].to_numpy(dtype=bool)
+            | flags["sales"].isna().to_numpy()
+        )
+    masks = FoldMasks(
+        train_unavailable=unavailable,
+        train_probable_stockout=flags["is_probable_stockout"].to_numpy(dtype=bool),
+        test_unavailable=np.zeros(0, dtype=bool),
+    )
+    history = history_frame(panel.drop(columns=["day_status"]), masks)
+    model = make_kalman("ll_s7", "empirical").fit_for(history, name)
+    means, _ = forecast_moments(model, HORIZON)
+    point = np.clip(means, 0.0, None)
+    segments = segments_at_cutoff(panel, cutoff_num).set_index("id")
+    observed_days = _observed_days_after_launch(panel)
+    days = [last_day + timedelta(days=h) for h in range(1, HORIZON + 1)]
+    closed_h = np.array([d.weekday() in closed_days for d in days], dtype=bool)
+    point[:, closed_h] = 0.0
+    return ServedFit(
+        model, masks, point, segments, observed_days, days, last_day, closed_h, unpriced
+    )
 
 
 def run_forecast(
@@ -658,33 +742,12 @@ def run_forecast(
                 "days": [WEEKDAYS[d] for d in closed_days],
                 "forecast": "0 on these weekdays (declared at import)",
             }
-        last_day = pd.Timestamp(panel["date"].max()).date()
-        cutoff_num = int(panel["d_num"].max())
-        fold = Fold("serve", "test", cutoff_num)
-        flags = training_flags(panel, fold, config)
-        unavailable = flags["is_unavailable"].to_numpy(dtype=bool)
-        if panel["sell_price"].isna().all():
-            # No prices in the dataset: "unpriced" says nothing about availability here.
-            unavailable = (
-                flags["is_prelaunch"].to_numpy(dtype=bool)
-                | flags["is_probable_stockout"].to_numpy(dtype=bool)
-                | flags["sales"].isna().to_numpy()
-            )
+        served = fit_served_model(panel, config, closed_days, run_id)
+        if served.unpriced:
             run_config["unpriced_mask"] = "not applied (dataset has no prices)"
-        masks = FoldMasks(
-            train_unavailable=unavailable,
-            train_probable_stockout=flags["is_probable_stockout"].to_numpy(dtype=bool),
-            test_unavailable=np.zeros(0, dtype=bool),
-        )
-        history = history_frame(panel.drop(columns=["day_status"]), masks)
-        model = make_kalman("ll_s7", "empirical").fit_for(history, run_id)
-        means, _ = forecast_moments(model, HORIZON)
-        point = np.clip(means, 0.0, None)
-        segments = segments_at_cutoff(panel, cutoff_num).set_index("id")
-        observed_days = _observed_days_after_launch(panel)
-        days = [last_day + timedelta(days=h) for h in range(1, HORIZON + 1)]
-        closed_h = np.array([d.weekday() in closed_days for d in days], dtype=bool)
-        point[:, closed_h] = 0.0
+        model, masks, point = served.model, served.masks, served.point
+        segments, observed_days, days = served.segments, served.observed_days, served.days
+        last_day, closed_h = served.last_day, served.closed_h
         fit_rows: list[dict[str, Any]] = []
         forecast_rows: list[dict[str, Any]] = []
         for i, series_id in enumerate(model.ids):
@@ -836,6 +899,33 @@ SUPPLY_REASONS = (
 )
 
 
+MODE_NOTES = {
+    "M0": "rule-based: the shop's own min/max stock, not a forecast",
+    "M1": "provisional: the uncertainty is not validated on this dataset",
+    "M2": "validated on this dataset",
+}
+RULE_BASED = "rule_based"
+
+
+def _cells(entries: Sequence[CalibrationEntry]) -> dict[str, list[UncertaintyCell]]:
+    cells: dict[str, list[UncertaintyCell]] = {}
+    for e in entries:
+        cells.setdefault(e.segment, []).append(
+            UncertaintyCell(e.id, e.window_days, e.error_quantile, e.status, e.segment, e.kind)
+        )
+    return cells
+
+
+def demoted_cells(run: ModelRun | None) -> set[tuple[str, int, int]]:
+    """(segment, window, service level bp) cells a monitoring run took out of mode M2."""
+    if run is None:
+        return set()
+    return {
+        (str(c["segment"]), int(c["window_days"]), int(c["service_level_bp"]))
+        for c in run.metrics.get("demoted", [])
+    }
+
+
 def _supply_plan(
     factory: sessionmaker[Session],
     run_id: str,
@@ -844,22 +934,44 @@ def _supply_plan(
     transferred: bool,
     service_level_bp: int,
     min_observed_days: int,
+    validation_run_id: str | None = None,
+    monitoring_run_id: str | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """The supply planner: one line per series from its supplier's terms (`inventory.planner`)."""
+    """The supply planner: one line per series from its supplier's terms (`inventory.planner`).
+
+    Each line has a mode:
+
+    - **M2** (validated on this dataset): the uncertainty cell for exactly this window was
+      validated on this dataset's own history (the shop's validation run, or the benchmark's
+      own calibration when the forecast is on the benchmark itself), and no monitoring run has
+      taken that cell out of M2;
+    - **M1** (provisional): any other calibrated uncertainty: transferred from the benchmark,
+      borrowed from a longer window, or not validated;
+    - **M0** (rule-based): too little history, a unit the calibration does not cover, or a
+      window beyond every calibrated one. The quantity follows the item's min_stock/max_stock;
+      without them the series is listed with its reason and gets no line.
+
+    Whatever the mode, a count that disagrees with the previous count minus sales plus receipts
+    (`planner.check_stock`) gives no quantity: the line says "count this item" and keeps the
+    quantity it would have ordered. Demo stock or a count older than 14 days keeps the quantity
+    with the warning "stock unverified".
+    """
     with factory() as session:
-        entries = [
-            e
-            for e in repository.calibration_entries(session, calibration_run_id, forecast_run.model)
-            if e.service_level_bp == service_level_bp
-        ]
-        available = sorted(
-            {
-                e.service_level_bp / 10_000
+        every = repository.calibration_entries(session, calibration_run_id, forecast_run.model)
+        entries = [e for e in every if e.service_level_bp == service_level_bp]
+        available = sorted({e.service_level_bp / 10_000 for e in every})
+        shop_entries = (
+            [
+                e
                 for e in repository.calibration_entries(
-                    session, calibration_run_id, forecast_run.model
+                    session, validation_run_id, forecast_run.model
                 )
-            }
+                if e.service_level_bp == service_level_bp
+            ]
+            if validation_run_id
+            else []
         )
+        monitoring = session.get(ModelRun, monitoring_run_id) if monitoring_run_id else None
         fits = {
             f.series_id: f
             for f in session.scalars(
@@ -888,6 +1000,9 @@ def _supply_plan(
         terms = catalog.supply_terms(session)
         suppliers = catalog.suppliers_by_id(session)
         counts = catalog.latest_counts(session)
+        previous = catalog.previous_counts(session)
+        received = catalog.received_lines(session)
+        rules = catalog.min_max_rules(session)
         orders_import, orders_as_of, outstanding = catalog.outstanding_orders(session)
         snapshots = repository.current_inventory(session, list(fits))
     if not entries:
@@ -900,13 +1015,9 @@ def _supply_plan(
     last_day = dataset.last_day
     paths = forecast.pivot(index="series_id", columns="h", values="mean")
     first_forecast_day = pd.Timestamp(forecast["day"].min()).date()
-    cells: dict[str, list[UncertaintyCell]] = {}
-    for e in entries:
-        cells.setdefault(e.segment, []).append(
-            UncertaintyCell(
-                e.id, e.lead_time_days + e.review_days, e.error_quantile, e.status, e.segment
-            )
-        )
+    cells = _cells(entries)
+    shop_cells = _cells(shop_entries)
+    demoted = demoted_cells(monitoring)
     benchmark_status = {e.id: e.status for e in entries}
     skipped: dict[str, list[str]] = {name: [] for name in SUPPLY_REASONS}
     plans: list[dict[str, Any]] = []
@@ -914,12 +1025,15 @@ def _supply_plan(
     for series_id, fit in fits.items():
         store, code, unit = series.get(series_id, ("", series_id, "piece"))
         item = aliases.get(code, code)
+        m0_reason: str | None = None
         if unit != "piece":
-            skipped["unit_not_calibrated"].append(series_id)
-            continue
-        observed = int(fit.params.get("observed_days_after_launch", min_observed_days))
-        if observed < min_observed_days:
-            skipped["insufficient_history"].append(series_id)
+            m0_reason = "unit_not_calibrated"
+        elif int(fit.params.get("observed_days_after_launch", min_observed_days)) < (
+            min_observed_days
+        ):
+            m0_reason = "insufficient_history"
+        if m0_reason is not None and item not in rules:
+            skipped[m0_reason].append(series_id)
             continue
         options = terms.get(item, [])
         if not options:
@@ -939,11 +1053,41 @@ def _supply_plan(
             continue
         review = planner.review_days(term["order_weekdays"])
         window = lead + review
-        usable = cells.get(fit.segment) or cells.get("all", [])
-        uncertainty = planner.pick_uncertainty(usable, window)
-        if uncertainty is None:
-            skipped["lead_time_beyond_calibration"].append(series_id)
-            continue
+        uncertainty: planner.Uncertainty | None = None
+        mode = "M0"
+        own_data = False
+        demoted_note: str | None = None
+        if m0_reason is None:
+            shop = planner.pick_uncertainty(
+                shop_cells.get(fit.segment) or shop_cells.get("all", []), window
+            )
+            if shop is not None and not shop.borrowed and shop.cell.status == "validated":
+                uncertainty, own_data = shop, True
+            else:
+                uncertainty = planner.pick_uncertainty(
+                    cells.get(fit.segment) or cells.get("all", []), window
+                )
+                own_data = not transferred
+            if uncertainty is None:
+                m0_reason = "lead_time_beyond_calibration"
+                if item not in rules:
+                    skipped[m0_reason].append(series_id)
+                    continue
+            else:
+                mode = (
+                    "M2"
+                    if own_data
+                    and not uncertainty.borrowed
+                    and uncertainty.cell.status == "validated"
+                    else "M1"
+                )
+                key = (uncertainty.cell.segment, uncertainty.cell.window, service_level_bp)
+                if mode == "M2" and key in demoted:
+                    mode = "M1"
+                    demoted_note = (
+                        f"taken out of M2 by monitoring run {monitoring_run_id}: coverage of "
+                        "earlier lines was outside the tolerance"
+                    )
         count = counts.get((store, item))
         snap = snapshots.get(series_id)
         # (on hand, counted on, stock count id, snapshot id, source)
@@ -964,7 +1108,8 @@ def _supply_plan(
         else:
             skipped["no_stock_position"].append(series_id)
             continue
-        if stock[1] < last_day:
+        before = previous.get((store, item)) if stock[2] is not None else None
+        if stock[1] < last_day or before is not None:
             needs_sales.add(series_id)
         plans.append(
             {
@@ -978,31 +1123,60 @@ def _supply_plan(
                 "review": review,
                 "window": window,
                 "uncertainty": uncertainty,
+                "mode": mode,
+                "m0_reason": m0_reason,
+                "demoted_note": demoted_note,
                 "stock": stock,
+                "previous": before,
                 "snap": snap,
             }
         )
-    sold_after: dict[tuple[str, date], float] = {}
+    sales_by_series: dict[str, pd.DataFrame] = {}
     if needs_sales:
         with factory() as session:
             panel = panel_from_db(session, forecast_run.dataset_id)
         panel = panel[panel["id"].isin(needs_sales)]
-        for plan in plans:
-            if plan["series_id"] in needs_sales:
-                day = plan["stock"][1]
-                rows_after = panel[
-                    (panel["id"] == plan["series_id"]) & (panel["date"] > pd.Timestamp(day))
-                ]
-                sold_after[(plan["series_id"], day)] = float(rows_after["sales"].fillna(0).sum())
+        sales_by_series = {str(k): g for k, g in panel.groupby("id")}
+
+    def sold(series_id: str, after: date, through: date) -> float:
+        rows = sales_by_series.get(series_id)
+        if rows is None:
+            return 0.0
+        dates = rows["date"]
+        keep = (dates > pd.Timestamp(after)) & (dates <= pd.Timestamp(through))
+        return float(rows.loc[keep, "sales"].fillna(0).sum())
+
     rows: list[dict[str, Any]] = []
     lines: list[dict[str, Any]] = []
     status_counts: dict[str, int] = {}
+    mode_counts: dict[str, int] = {}
+    check_counts: dict[str, int] = {}
     n_borrowed = n_rolled = 0
     for plan in plans:
-        series_id, term, uncertainty = plan["series_id"], plan["term"], plan["uncertainty"]
+        series_id, term = plan["series_id"], plan["term"]
+        uncertainty, mode = plan["uncertainty"], plan["mode"]
         counted, counted_on, count_id, snapshot_id, source = plan["stock"]
         position = planner.roll_forward(
-            counted, counted_on, last_day, sold_after.get((series_id, counted_on), 0.0), source
+            counted, counted_on, last_day, sold(series_id, counted_on, last_day), source
+        )
+        before = plan["previous"]
+        received_since = (
+            0.0
+            if before is None
+            else sum(
+                qty
+                for day, qty in received.get((plan["store"], plan["item"]), [])
+                if before.counted_on < day <= counted_on
+            )
+        )
+        stock_check = planner.check_stock(
+            source != DEMO_SOURCE,
+            counted_on,
+            last_day,
+            None if before is None else (before.on_hand, before.counted_on),
+            counted if before is not None else None,
+            0.0 if before is None else sold(series_id, before.counted_on, counted_on),
+            received_since,
         )
         if orders_import is not None:
             on_order = outstanding.get((plan["store"], plan["item"]), 0.0)
@@ -1015,30 +1189,54 @@ def _supply_plan(
         path = paths.loc[series_id].to_numpy(dtype=np.float64)
         f_lead = planner.window_demand(path, plan["lead"], first_forecast_day, closed)
         f_window = planner.window_demand(path, plan["window"], first_forecast_day, closed)
-        ss, calibrated_demand = planner.safety_stock(uncertainty, path, first_forecast_day, closed)
-        level = max(f_window + ss, 0.0)
         ip = position.on_hand + on_order
-        steps = planner.apply_supply_terms(level - ip, term["moq"], term["pack_size"])
+        warnings: list[str] = []
+        if mode == "M0":
+            low, high = rules[plan["item"]]
+            ss, calibrated_demand, level = 0.0, f_window, high
+            raw = planner.min_max_need(ip, low, high)
+            status = RULE_BASED
+            warnings.append(
+                f"{MODE_NOTES['M0']} ({_M0_NOTES[plan['m0_reason']]}): order up to "
+                f"{high:g} once the position is at or below {low:g}"
+            )
+        else:
+            ss, calibrated_demand = planner.safety_stock(
+                uncertainty, path, first_forecast_day, closed
+            )
+            level = max(f_window + ss, 0.0)
+            raw = level - ip
+            status = (
+                "transferred"
+                if transferred and uncertainty.cell.entry_id in benchmark_status
+                else uncertainty.cell.status
+            )
+            warnings.extend(WARNINGS[status])
+            if uncertainty.borrowed:
+                warnings.append(uncertainty.label)
+                n_borrowed += 1
+            if plan["demoted_note"]:
+                warnings.append(plan["demoted_note"])
+        steps = planner.apply_supply_terms(raw, term["moq"], term["pack_size"])
+        order_quantity = 0.0 if stock_check.withholds else steps.order_quantity
         value = (
             None
-            if term["unit_cost"] is None
-            else round(steps.order_quantity * term["unit_cost"], 6)
+            if term["unit_cost"] is None or stock_check.withholds
+            else round(order_quantity * term["unit_cost"], 6)
         )
-        status = "transferred" if transferred else uncertainty.cell.status
-        validated = status == "validated" and not uncertainty.borrowed
-        warnings = list(WARNINGS[status])
-        if uncertainty.borrowed:
-            warnings.append(uncertainty.label)
-            n_borrowed += 1
         note = position.note()
         if note:
             warnings.append(note)
             n_rolled += 1
-        if source == DEMO_SOURCE:
-            warnings.append("stock is demo-simulated, not a real count")
+        count_warning = stock_check.warning()
+        if count_warning:
+            warnings.append(count_warning)
         daily = float(path.mean())
+        validated = mode == "M2"
         breakdown = {
             "planner": "supply",
+            "mode": mode,
+            "mode_note": MODE_NOTES[mode],
             "series_id": series_id,
             "model": forecast_run.model,
             "segment": plan["fit"].segment,
@@ -1056,18 +1254,30 @@ def _supply_plan(
             "service_level": service_level_bp / 10_000,
             "expected_demand_lead_time": f_lead,
             "expected_demand_protection_window": f_window,
-            "uncertainty": uncertainty.label,
-            "uncertainty_window_days": uncertainty.cell.window,
-            "uncertainty_borrowed": uncertainty.borrowed,
+            "uncertainty": None if uncertainty is None else uncertainty.label,
+            "uncertainty_window_days": None if uncertainty is None else uncertainty.cell.window,
+            "uncertainty_kind": None if uncertainty is None else uncertainty.cell.kind,
+            "uncertainty_borrowed": False if uncertainty is None else uncertainty.borrowed,
             "uncertainty_validated": validated,
-            "error_quantile": uncertainty.cell.error_quantile,
+            "uncertainty_source": (
+                None
+                if uncertainty is None
+                else "this dataset's validation run"
+                if uncertainty.cell.entry_id not in benchmark_status
+                else "calibration run"
+            ),
+            "error_quantile": None if uncertainty is None else uncertainty.cell.error_quantile,
             "expected_demand_uncertainty_window": calibrated_demand,
             "safety_stock": ss,
             "safety_stock_method": (
-                "empirical window errors (tuning folds, per segment), in units of the "
-                f"calibrated {uncertainty.cell.window}-day window"
+                "none: the shop's min/max rule"
+                if uncertainty is None
+                else "empirical window errors (per segment), in units of the calibrated "
+                f"{uncertainty.cell.window}-day window"
             ),
             "order_up_to_level": level,
+            "min_stock": rules[plan["item"]][0] if mode == "M0" else None,
+            "max_stock": rules[plan["item"]][1] if mode == "M0" else None,
             "stock_source": source,
             "stock_counted_on": str(counted_on),
             "on_hand_counted": counted,
@@ -1076,17 +1286,23 @@ def _supply_plan(
             "on_order": on_order,
             "on_order_source": on_order_source,
             "inventory_position": ip,
+            "stock_check": stock_check.status,
+            "stock_check_detail": stock_check.detail,
+            "received_since_previous_count": received_since,
             "quantity_steps": steps.to_dict(),
+            "quantity_if_stock_is_right": steps.order_quantity,
             "moq": term["moq"],
             "pack_size": term["pack_size"],
             "order_quantity_raw": steps.raw,
-            "order_quantity": steps.order_quantity,
+            "order_quantity": order_quantity,
             "unit_cost": term["unit_cost"],
             "currency": term["currency"],
             "order_value": value,
             "calibration_status": status,
-            "calibration_status_on_benchmark": benchmark_status[uncertainty.cell.entry_id],
-            "calibration_segment": uncertainty.cell.segment,
+            "calibration_status_on_benchmark": (
+                None if uncertainty is None else benchmark_status.get(uncertainty.cell.entry_id)
+            ),
+            "calibration_segment": None if uncertainty is None else uncertainty.cell.segment,
             "warnings": warnings,
             "assumptions": [
                 *list(ASSUMPTIONS),
@@ -1095,6 +1311,8 @@ def _supply_plan(
             ],
         }
         status_counts[status] = status_counts.get(status, 0) + 1
+        mode_counts[mode] = mode_counts.get(mode, 0) + 1
+        check_counts[stock_check.status] = check_counts.get(stock_check.status, 0) + 1
         rows.append(
             {
                 "model_run_id": run_id,
@@ -1102,7 +1320,7 @@ def _supply_plan(
                 "lead_time_days": plan["lead"],
                 "service_level_bp": service_level_bp,
                 "inventory_snapshot_id": snapshot_id,
-                "calibration_entry_id": uncertainty.cell.entry_id,
+                "calibration_entry_id": None if uncertainty is None else uncertainty.cell.entry_id,
                 "review_days": plan["review"],
                 "case_pack": int(term["pack_size"]),
                 "segment": plan["fit"].segment,
@@ -1113,7 +1331,7 @@ def _supply_plan(
                 "order_up_to_level": level,
                 "inventory_position": ip,
                 "order_quantity_raw": steps.raw,
-                "order_quantity": steps.order_quantity,
+                "order_quantity": order_quantity,
                 "days_of_cover": position.on_hand / daily if daily > 0 else None,
                 "breakdown": breakdown,
                 "planner": "supply",
@@ -1123,13 +1341,15 @@ def _supply_plan(
                 "order_value": value,
                 "stock_count_id": count_id,
                 "open_orders_import_id": orders_import,
+                "mode": mode,
+                "stock_check": stock_check.status,
             }
         )
         lines.append(
             {
                 "supplier_id": term["supplier_id"],
                 "store_id": plan["store"],
-                "order_quantity": steps.order_quantity,
+                "order_quantity": order_quantity,
                 "order_value": value,
             }
         )
@@ -1137,22 +1357,39 @@ def _supply_plan(
         "n_recommendations": len(rows),
         "n_series": len(fits),
         "status_counts": status_counts,
+        "mode_counts": mode_counts,
+        "stock_check_counts": check_counts,
         "n_uncertainty_borrowed": n_borrowed,
         "n_counts_rolled_forward": n_rolled,
         "open_orders_snapshot": orders_import,
+        "validation_run": validation_run_id,
+        "monitoring_run": monitoring_run_id,
+        "demoted_cells": [
+            {"segment": s, "window_days": w, "service_level_bp": bp} for s, w, bp in sorted(demoted)
+        ],
         "supplier_orders": [o.to_dict() for o in planner.supplier_orders(lines, suppliers)],
     }
     notes = {
         "unit_not_calibrated": "uncertainty is calibrated for unit counts only; items sold by "
-        "weight or volume get forecasts but no recommendation",
+        "weight or volume get forecasts but no recommendation unless they have min_stock and "
+        "max_stock",
+        "insufficient_history": "fewer observed days than the minimum; items with min_stock and "
+        "max_stock get a rule-based (M0) line instead",
         "lead_time_beyond_calibration": "the protection window is longer than every calibrated "
-        "window",
+        "window; items with min_stock and max_stock get a rule-based (M0) line instead",
     }
     for name, members in skipped.items():
         metrics[name] = {"count": len(members), "series": sorted(members)}
         if name in notes:
             metrics[name]["note"] = notes[name]
     return rows, metrics
+
+
+_M0_NOTES = {
+    "unit_not_calibrated": "sold by weight or volume",
+    "insufficient_history": "too little sales history for a forecast-based quantity",
+    "lead_time_beyond_calibration": "the protection window is beyond every calibrated window",
+}
 
 
 def _grid_plan(
@@ -1167,7 +1404,13 @@ def _grid_plan(
     """The grid planner: one line per series and supported (lead time, service level)."""
     forecast_run_id = forecast_run.id
     with factory() as session:
-        entries = repository.calibration_entries(session, calibration_run_id, forecast_run.model)
+        # anchors only, and no zero lead time: a format-2 export also has interpolated windows
+        # and W = 7 (L = 0) for the supply planner, which the fixed grid does not need
+        entries = [
+            e
+            for e in repository.calibration_entries(session, calibration_run_id, forecast_run.model)
+            if e.kind == "anchor" and e.lead_time_days >= 1
+        ]
         fits = {
             f.series_id: f
             for f in session.scalars(
@@ -1284,6 +1527,8 @@ def run_recommendations(
     min_observed_days: int = MIN_OBSERVED_DAYS,
     planner: Literal["grid", "supply"] = "grid",
     service_level: float = 0.95,
+    validation_run_id: str | None = None,
+    monitoring_run_id: str | None = None,
 ) -> str:
     """Compute order-up-to recommendations for every eligible series and supported setting.
 
@@ -1296,6 +1541,10 @@ def run_recommendations(
     observed history"), without a stock position, or sold by weight or volume (kg, l: the
     lead-time uncertainty is calibrated on unit counts only) get no recommendation and are
     listed in the run's metrics instead.
+
+    Supply planner only: `validation_run_id` is this dataset's own validation run
+    (`services.validation`), whose validated cells give mode M2; `monitoring_run_id` is a
+    monitoring run (`services.monitoring`) whose demoted cells are kept out of M2.
     """
     started = _now()
     clock = time.perf_counter()
@@ -1318,6 +1567,17 @@ def run_recommendations(
     transferred = calibration_run.dataset_id != forecast_run.dataset_id
     if planner not in ("grid", "supply"):
         raise ValueError("planner must be 'grid' or 'supply'")
+    if planner == "grid" and (validation_run_id or monitoring_run_id):
+        raise ValueError("validation and monitoring runs are used by the supply planner only")
+    with factory() as session:
+        for run_id_, kind in ((validation_run_id, "validation"), (monitoring_run_id, "monitoring")):
+            if run_id_ is None:
+                continue
+            other = session.get(ModelRun, run_id_)
+            if other is None or other.kind != kind or other.status != "succeeded":
+                raise ValueError(f"a succeeded {kind} run is required")
+            if other.dataset_id != forecast_run.dataset_id:
+                raise ValueError(f"the {kind} run belongs to another dataset")
     config: dict[str, Any] = {
         "planner": planner,
         "review_days": REVIEW_DAYS if planner == "grid" else "from the supplier's order days",
@@ -1327,6 +1587,17 @@ def run_recommendations(
         "calibration_transferred": transferred,
         "calibration_dataset": calibration_run.dataset_id,
     }
+    if planner == "supply":
+        config["validation_run_id"] = validation_run_id
+        config["monitoring_run_id"] = monitoring_run_id
+        config["stock_check"] = {
+            "max_count_age_days": STOCK_MAX_AGE_DAYS,
+            "stale": "warning 'stock unverified'; the quantity is kept",
+            "mismatch": f"quantity withheld when the count differs by more than "
+            f"{MISMATCH_UNITS:g} units and {MISMATCH_SHARE:.0%} from the previous count minus "
+            "recorded sales plus received quantities (open-order lines dated by expected, else "
+            "order, day)",
+        }
 
     def failed(error: str) -> ModelRun:
         return ModelRun(
@@ -1356,6 +1627,8 @@ def run_recommendations(
                 transferred,
                 to_bp(service_level),
                 min_observed_days,
+                validation_run_id,
+                monitoring_run_id,
             )
         else:
             rows, metrics = _grid_plan(

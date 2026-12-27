@@ -115,7 +115,9 @@ def test_a_supply_job_orders_by_supplier_terms_and_exports_purchase_orders(api: 
     assert orders.status_code == 200, orders.text
     rows = {r["item_id"]: r for r in csv.DictReader(io.StringIO(orders.text))}
     ok = {item for item, r in rows.items() if r["status"] == "ok"}
-    assert ok == {"20725", "21212", "22386", "72760B"}  # the SUP_A items
+    assert ok == {"21212", "22386", "72760B"}  # the SUP_A items but 20725
+    # 20725: 52 counted on 23 Aug, 180 sold since and nothing received, but 35 counted on 30 Aug
+    assert rows["20725"]["status"] == "count this item"
     first = rows["20725"]
     assert (first["supplier_id"], first["pack_size"], first["moq"]) == ("SUP_A", "10.0", "20.0")
     assert first["lead_time_days"] == "5" and first["review_days"] == "4"
@@ -124,6 +126,9 @@ def test_a_supply_job_orders_by_supplier_terms_and_exports_purchase_orders(api: 
     assert float(first["order_quantity"]) % 10 == 0
     assert first["calibration_status"] == "transferred"
     assert first["calibration_status_on_benchmark"] == "not_validated"  # 0.95 in the test export
+    assert (first["mode"], first["stock_check"]) == ("M1", "count_mismatch")  # transferred
+    assert float(first["order_quantity"]) == 0.0
+    assert rows["21212"]["stock_check"] == "ok"
     # 22993 and 82482 are SUP_B (lead 10 days, review 7: W = 17, beyond W = 14)
     assert rows["22993"]["status"] == rows["82482"]["status"] == "lead time beyond calibration"
     assert set(rows) == {"20725", "21212", "22386", "22993", "72760B", "82482"}
@@ -150,6 +155,43 @@ def test_a_supply_job_orders_by_supplier_terms_and_exports_purchase_orders(api: 
         if total["min_order_value"]:
             shortfall = max(float(total["min_order_value"]) - value, 0.0)
             assert float(total["shortfall"]) == round(shortfall, 2)
+
+
+def _job(api: Api, path: str, body: dict[str, Any]) -> dict[str, Any]:
+    started = api.client.post(f"/api/v1/jobs/{path}", headers=HEADERS, json=body)
+    assert started.status_code == 202, started.text
+    api.runner.wait(started.json()["id"], timeout=120)
+    job = api.client.get(f"/api/v1/jobs/{started.json()['id']}", headers=HEADERS).json()
+    assert job["status"] == "succeeded", job
+    return dict(job)
+
+
+def test_validation_and_monitoring_jobs_feed_the_supply_job(api: Api) -> None:
+    _load(api)
+    dataset = api.client.get("/api/v1/datasets", headers=HEADERS).json()[0]["id"]
+    assert import_calibration(api).status_code == 201
+    validation = _job(api, "validation", {"dataset_id": dataset})
+    assert validation["kind"] == "validation"
+    run_id = validation["result"]["validation_run_id"]
+    run = api.client.get(f"/api/v1/runs/{run_id}", headers=HEADERS).json()
+    assert run["kind"] == "validation" and run["metrics"]["n_validated_cells"] == 0
+    listed = api.client.get("/api/v1/runs", headers=HEADERS, params={"kind": "validation"})
+    assert [r["id"] for r in listed.json()] == [run_id]
+    # the supply job picks up the dataset's validation run by itself
+    supply = _job(
+        api, "forecast", {"dataset_id": dataset, "planner": "supply", "service_level": 0.9}
+    )
+    assert supply["result"]["validation_run_id"] == run_id
+    monitoring = _job(api, "monitoring", {"dataset_id": dataset})
+    assert monitoring["kind"] == "monitoring"
+    scored = api.client.get(
+        f"/api/v1/runs/{monitoring['result']['monitoring_run_id']}", headers=HEADERS
+    ).json()
+    assert scored["metrics"]["counts"]["scored"] == 0  # no sales after the run yet
+    missing = api.client.post(
+        "/api/v1/jobs/validation", headers=HEADERS, json={"dataset_id": "nope"}
+    )
+    assert missing.status_code == 404
 
 
 def test_purchase_orders_need_a_supply_run(api: Api) -> None:

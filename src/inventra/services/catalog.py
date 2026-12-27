@@ -466,6 +466,45 @@ def latest_counts(session: Session) -> dict[tuple[str, str], StockCount]:
     return best
 
 
+def previous_counts(session: Session) -> dict[tuple[str, str], StockCount]:
+    """The count before the current one per (store, item), on an earlier day."""
+    by_key: dict[tuple[str, str], list[StockCount]] = {}
+    for count in session.scalars(select(StockCount).order_by(StockCount.id)):
+        by_key.setdefault((count.store_id, count.item_id), []).append(count)
+    out: dict[tuple[str, str], StockCount] = {}
+    for key, counts in by_key.items():
+        latest = max(c.counted_on for c in counts)
+        earlier = [c for c in counts if c.counted_on < latest]
+        if earlier:
+            out[key] = max(earlier, key=lambda c: (c.counted_on, c.id))
+    return out
+
+
+def received_lines(session: Session) -> dict[tuple[str, str], list[tuple[date, float]]]:
+    """Received quantities on the current open-orders snapshot per (store, item), each dated by
+    its expected day, else its order day (lines with neither are left out). The snapshot does
+    not say when goods arrived, so this date is an approximation."""
+    snapshot = _latest_snapshot(session)
+    out: dict[tuple[str, str], list[tuple[date, float]]] = {}
+    if snapshot is None:
+        return out
+    for line in session.scalars(select(OpenOrderLine).where(OpenOrderLine.import_id == snapshot)):
+        day = line.expected_day or line.order_day
+        if line.qty_received > 0 and day is not None:
+            out.setdefault((line.store_id, line.item_id), []).append((day, line.qty_received))
+    return out
+
+
+def min_max_rules(session: Session) -> dict[str, tuple[float, float]]:
+    """Items with the shop's own (min_stock, max_stock) rule."""
+    rows = session.execute(
+        select(CatalogItem.item_id, CatalogItem.min_stock, CatalogItem.max_stock).where(
+            CatalogItem.max_stock.is_not(None)
+        )
+    )
+    return {item: (float(low or 0.0), float(high or 0.0)) for item, low, high in rows}
+
+
 def outstanding_orders(
     session: Session,
 ) -> tuple[str | None, date | None, dict[tuple[str, str], float]]:

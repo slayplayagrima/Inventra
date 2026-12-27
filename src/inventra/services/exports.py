@@ -3,10 +3,12 @@
 Every export names a recommendation run; the forecast export uses that run's parent forecast
 run, so the two files always describe the same model run. Supply-planner runs also have a
 purchase-order export: one block per supplier and store, with the total against the supplier's
-minimum order value. Series without an order quantity
-(insufficient observed history, no stock position, or a unit sold by weight or volume that
-the uncertainty calibration does not cover) are included as rows with a reason
-instead of being silently left out.
+minimum order value. Supply lines carry their mode (M0 rule-based, M1 provisional, M2 validated
+on this dataset) and stock check; a line whose count disagrees with the previous count minus
+sales plus receipts has the status "count this item" and no quantity. Series without an order
+quantity (insufficient observed history, no stock position, or a unit sold by weight or volume
+that the uncertainty calibration does not cover) are included as rows with a reason instead of
+being silently left out.
 
 Cells that a spreadsheet could interpret as a formula (text starting with =, +, -, @, tab or
 carriage return) are prefixed with a single quote (CSV injection defence). Numeric values are
@@ -108,7 +110,9 @@ SUPPLY_COLUMNS = (
     "quantity_steps",
     "uncertainty",
 )
-ORDER_LIST_COLUMNS = (*ORDER_COLUMNS, *SUPPLY_COLUMNS)
+MODE_COLUMNS = ("mode", "stock_check")
+ORDER_LIST_COLUMNS = (*ORDER_COLUMNS, *SUPPLY_COLUMNS, *MODE_COLUMNS)
+COUNT_THIS_ITEM = "count this item"
 REASONS = (
     ("insufficient_history", "insufficient observed history"),
     ("no_stock_position", "no stock position"),
@@ -204,19 +208,23 @@ def order_list_csv(
                 b.get("on_order_source"),
                 _steps(b),
                 b.get("uncertainty"),
+                r.mode,
+                r.stock_check,
             ]
         else:
             snap = snapshots[r.inventory_snapshot_id] if r.inventory_snapshot_id else None
             on_hand = None if snap is None else snap.on_hand
             on_order = None if snap is None else snap.on_order
             source = None if snap is None else snap.source
-            extra = [None, None, r.case_pack] + [None] * (len(SUPPLY_COLUMNS) - 3)
+            extra = [None, None, r.case_pack] + [None] * (
+                len(SUPPLY_COLUMNS) + len(MODE_COLUMNS) - 3
+            )
         rows.append(
             [
                 store,
                 item,
                 r.series_id,
-                "ok",
+                COUNT_THIS_ITEM if r.stock_check == "count_mismatch" else "ok",
                 r.segment,
                 r.lead_time_days,
                 r.review_days,

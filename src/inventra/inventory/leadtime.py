@@ -196,6 +196,23 @@ def lookup_quantile(
     return np.array([float(table.get(segment, fallback)) for segment in segments])
 
 
+def interpolate_quantile(anchors: Mapping[int, float], window: int) -> float | None:
+    """q for `window` days, linear in W between the two nearest calibrated anchor windows.
+
+    An anchor window returns its own q. A window outside [min anchor, max anchor] returns None:
+    nothing is extrapolated.
+    """
+    if window in anchors:
+        return float(anchors[window])
+    lower = [w for w in anchors if w < window]
+    upper = [w for w in anchors if w > window]
+    if not lower or not upper:
+        return None
+    a, b = max(lower), min(upper)
+    t = (window - a) / (b - a)
+    return float(anchors[a] + t * (anchors[b] - anchors[a]))
+
+
 def empirical_safety_stock(
     forecast: NDArray[np.float64], q: NDArray[np.float64]
 ) -> NDArray[np.float64]:

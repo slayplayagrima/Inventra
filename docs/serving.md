@@ -45,8 +45,12 @@ forecast run + calibration run + current stock ──order-up-to policy──►
 ## Calibration: supported versus validated
 
 - **Supported:** a (model, segment, lead time, service level) is *supported* only if a
-  calibration entry exists for it (currently L in {2, 7}, R = 7, alpha in {0.80, 0.90, 0.95,
-  0.98}). Anything else is unsupported, and 7b will reject it rather than extrapolate.
+  calibration entry exists for it. A format-1 export (the Step 6 study) has L in {2, 7}, R = 7;
+  a format-2 export (`inventory.windows`, see
+  [results/calibration-windows.md](results/calibration-windows.md)) has every window
+  W = 7 … 35 days with R = 7. Each entry stores its window (`window_days` = L + R) and its kind:
+  `anchor` (calibrated) or `interpolated` (q linear in W between two anchors). Nothing is
+  extrapolated beyond the last anchor. Both formats import; format-1 entries are anchors.
 - **Status:** each supported entry stores its own status from the Step 6 rule:
   - `validated`: within tolerance at the checked levels;
   - `not_validated`: checked, and outside tolerance;
@@ -58,6 +62,14 @@ forecast run + calibration run + current stock ──order-up-to policy──►
   (any client import), every recommendation is labelled `transferred`. Its warning reads
   "uncertainty calibrated on the M5 benchmark sample, not validated on this dataset". The
   original status is kept in the breakdown.
+- **Validated on this dataset (mode M2):** a validation job (`POST /api/v1/jobs/validation`,
+  `services.validation`) repeats the window procedure on the dataset's own history (rolling
+  weekly origins, earlier half calibrates, later half is scored) with extra gates: at least 8
+  origins in each half, at least 200 scored windows per (segment, W), coverage within ±0.05
+  overall and in the segment, and a window MAE below both the naive and the seasonal-naive
+  references. It is stored as a `validation` run with its own calibration entries; only its
+  `validated` entries give M2. A run whose gates fail is stored too, with the failed gate per
+  cell in `metrics.checks`.
 - **Service levels:** stored as integer basis points (`service_level_bp`, 0.95 → 9500), so keys
   compare exactly. Migration 0002 converted existing rows.
 
@@ -80,6 +92,18 @@ forecast run + calibration run + current stock ──order-up-to policy──►
   recorded sales after the count day (floored at 0), and the line says so. On order comes from
   the current open-orders snapshot; without any snapshot, from the stock import's `on_order`.
   Each line stores the stock count or snapshot and the open-orders import it used.
+- **Stock check (supply planner, `planner.check_stock`):**
+  - **Quantity withheld** (`count_mismatch`): the latest count differs from the previous count
+    minus the sales recorded between them plus the quantity received between them by more than
+    3 units and more than 20%. The line has `order_quantity` 0, the warning "count this item: …"
+    and the status "count this item" in the order list; the quantity it would have ordered stays
+    in the breakdown (`quantity_if_stock_is_right`).
+  - **Warning only** (`stale_count`, `no_real_count`): a count more than 14 days older than the
+    last sales day, or demo stock, adds "stock unverified: …" and keeps the quantity.
+  - **Received** comes from the current open-orders snapshot (`qty_received`). The snapshot
+    does not record when goods arrived, so a line's receipt is dated by its expected day, else
+    its order day; lines with neither are left out. Deliveries missing from the snapshot make a
+    later count look too high and withhold the quantity.
 - **Weighed items:** series whose unit is kg or l (`series.unit`) get forecasts but no
   recommendation, because the lead-time calibration is for unit counts. They are listed in the
   run's metrics under `unit_not_calibrated`, and in the order-list export with `status` "unit not
@@ -124,6 +148,40 @@ Migration 0006 adds nullable columns to `recommendations`:
 
 It also lets `inventory_snapshot_id` be empty, since a supply line may use a stock count instead.
 Existing lines keep every value. Downgrading is refused while any supply-planner line exists.
+
+## Modes on supply-planner lines (migration 0007)
+
+Every supply-planner line has a `mode`:
+
+| mode | when | quantity from |
+| --- | --- | --- |
+| M2, validated on this dataset | the uncertainty cell for exactly this window is `validated` on this dataset's own history (its validation run, or the benchmark's own calibration on the benchmark itself), and no monitoring run has demoted it | F_W + q·sqrt(F_W + 1) |
+| M1, provisional | any other calibrated uncertainty: transferred, borrowed from a longer window, or not validated | F_W + q·sqrt(F_W + 1), with the matching warning |
+| M0, rule-based | fewer than 56 observed days, a unit sold by weight or volume, or a window beyond every calibrated one | the item's own `min_stock`/`max_stock`: up to max once the position is at or below min |
+
+An item in the M0 situations without `min_stock`/`max_stock` gets no line and is listed with
+its reason, as before. M0 lines have no calibration entry (`calibration_entry_id` is NULL) and
+`calibration_status` "rule_based". The supply job uses the dataset's newest validation and
+monitoring runs unless others are named.
+
+**Monitoring** (`POST /api/v1/jobs/monitoring`, `services.monitoring`) scores stored supply
+lines once a newer sales import covers their whole protection window: covered when recorded
+sales over the window are at or below the order-up-to level, and the error A − F_W. Lines are
+matched by (store, item). Per (segment, uncertainty window, service level, mode) it reports the
+scored count, coverage and mean error; an M2 cell with at least 30 scored lines and coverage
+more than 0.05 from the service level is demoted, and the next supply run puts its lines in M1
+with a warning. Monitoring never promotes a cell.
+
+Migration 0007 adds `window_days` (filled as L + R), `kind` ("anchor" for existing rows) and
+`n_origins` to `calibration_entries`; `mode` and `stock_check` to `recommendations`, whose
+`calibration_entry_id` may now be NULL; and `min_stock`/`max_stock` to `catalog_items`. Existing
+rows keep every value. Downgrading is refused while any interpolated entry, mode, M0 line,
+validation or monitoring run, or min/max rule exists. On a copy of the local database (taken to
+0006 first) upgrading took 0.38 s and downgrading 0.04 s, and every table was identical
+afterwards.
+
+The grid planner is unchanged. With a format-2 calibration it uses the anchor entries with a
+lead time of at least one day (L = 2, 7, 14, 21, 28).
 
 ## Compact sales storage (migration 0004)
 
@@ -172,13 +230,15 @@ uv run inventra-batch --database-url sqlite:///data/inventra.db all \
   --calibration artifacts/inventory_calibration_<hash12>.json
 ```
 
-The calibration file comes from:
+The calibration file comes from the Step 6 study (format 1, W = 9 and 14) or the window study
+(format 2, W = 7 … 35):
 
 ```bash
 uv run python -m inventra.inventory.study --panel … --export-calibration …
+uv run python -m inventra.inventory.windows --panel … --export-calibration …
 ```
 
-Schema changes go through Alembic (`src/inventra/db/migrations`, revisions 0001 to 0005). Only
+Schema changes go through Alembic (`src/inventra/db/migrations`, revisions 0001 to 0007). Only
 portable SQLAlchemy types are used. At runtime, SQLite foreign keys are enforced, with a 30 s
 lock wait. Migrations run with a plain engine, because SQLite table rebuilds need foreign keys
 off. Downgrading 0004 writes every dense row back, so nothing is lost; on the M5 copy it took 8.0 s. Downgrading 0003 is refused while any stored units are fractional. 0005 only adds the catalog and supply tables; on a copy of the local database (at 0004) upgrading took 0.27 s and downgrading 0.01 s, and every existing table was identical afterwards. Downgrading 0005 drops the catalog and supply data. `inventra-batch init-db` or `inventra-api` applies them.

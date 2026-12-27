@@ -108,3 +108,41 @@ def test_supplier_totals_flag_a_shortfall_and_never_change_quantities() -> None:
     }
     assert b.shortfall is None
     assert [line["order_quantity"] for line in lines] == [20.0, 48.0, 0.0, 12.0]
+
+
+def test_an_interpolated_cell_says_so() -> None:
+    cell = planner.UncertaintyCell(1, 12, 1.3, "validated", "all", "interpolated")
+    label = planner.Uncertainty(cell, borrowed=False).label
+    assert label == "interpolated for W=12 between calibrated windows"
+
+
+def test_only_a_disagreeing_count_withholds_the_quantity() -> None:
+    last = date(2024, 3, 30)
+    assert planner.check_stock(True, date(2024, 3, 20), last).ok
+    demo = planner.check_stock(False, last, last)
+    assert demo.status == "no_real_count" and not demo.withholds
+    assert (demo.warning() or "").startswith("stock unverified")
+    stale = planner.check_stock(True, date(2024, 3, 15), last)
+    assert stale.status == "stale_count" and "15 days old" in (stale.detail or "")
+    assert not stale.withholds and (stale.warning() or "").startswith("stock unverified")
+    previous = (40.0, date(2024, 3, 23))
+    # 40 counted, 10 sold, 0 received: 30 expected; 25 is 5 off (17%): consistent
+    assert planner.check_stock(True, last, last, previous, 25.0, 10.0).ok
+    # 20 is 10 off (33%): withheld
+    low = planner.check_stock(True, last, last, previous, 20.0, 10.0)
+    assert low.status == "count_mismatch" and low.withholds
+    assert (low.warning() or "").startswith("count this item")
+    # higher than expected also disagrees, unless the receipts explain it
+    assert planner.check_stock(True, last, last, previous, 60.0, 10.0).withholds
+    assert planner.check_stock(True, last, last, previous, 60.0, 10.0, 30.0).ok
+    # 3 units or fewer never disagree, whatever the share
+    assert planner.check_stock(True, last, last, (5.0, date(2024, 3, 23)), 2.0, 0.0).ok
+    # a disagreeing count is withheld even when it is also old
+    old = planner.check_stock(True, date(2024, 3, 1), last, (40.0, date(2024, 2, 20)), 5.0)
+    assert old.status == "count_mismatch"
+
+
+def test_the_min_max_rule_orders_up_to_max_at_or_below_min() -> None:
+    assert planner.min_max_need(4.0, 4.0, 20.0) == 16.0
+    assert planner.min_max_need(5.0, 4.0, 20.0) == 0.0
+    assert planner.min_max_need(-2.0, 0.0, 6.0) == 8.0
