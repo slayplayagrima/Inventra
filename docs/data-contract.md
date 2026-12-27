@@ -224,7 +224,7 @@ with the row numbers. Recommendation runs with the supply planner use them (see
 
 | Kind | Required | Optional |
 | --- | --- | --- |
-| `items` | `item_id`, `name` | `unit` (piece, kg or l; default piece), `dept_id`, `cat_id`, `status` (active or discontinued) |
+| `items` | `item_id`, `name` | `unit` (piece, kg or l; default piece), `dept_id`, `cat_id`, `status` (active or discontinued), `min_stock` and `max_stock` (both or neither; 0 ≤ min ≤ max, max > 0) |
 | `item-aliases` | `alias_code`, `item_id` | `reason` (renamed, merged, supplier_code or other; default renamed), `note` |
 | `suppliers` | `supplier_id`, `name` | `currency` (3 letters), `min_order_value` (needs a currency), `default_lead_time_days` (0-365), `order_weekdays` (such as `MON,THU`) |
 | `supplier-items` | `item_id`, `supplier_id` | `supplier_sku`, `pack_size` (> 0, default 1), `moq` (≥ 0, default 0), `unit_cost` (≥ 0), `lead_time_days` (0-365), `preferred` (yes/no) |
@@ -239,6 +239,10 @@ Rules:
 - **Units:** supply quantities (pack sizes, MOQs, orders, counts) are in the item's catalog unit
   and must be whole for items sold by the piece. Grams and millilitres are refused in the items
   file: write kg or l. An item's unit must match the unit it already has in imported sales.
+- **Min/max stock:** the shop's own rule, in the item's unit, used only for mode M0 lines
+  (too little history, kg or l items, or a supplier window beyond calibration): order up to
+  `max_stock` once the stock position is at or below `min_stock`. An items file without these
+  columns leaves the stored rule unchanged.
 - **Master data** (items, aliases, suppliers, supply terms) is upserted by key: rows the file
   does not mention are left as they are. The report gives `n_inserted`, `n_updated` and
   `n_unchanged`.

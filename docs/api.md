@@ -31,7 +31,10 @@ INVENTRA_API_KEY=<a long random string> uv run inventra-api
    - `return_bill_prefix` (bill lines only, for example `C`);
    - `apply_item_aliases` (`true` to rewrite old item codes with the stored SKU aliases).
 2. `POST /api/v1/imports/stock`: stock counts for that dataset.
-3. `POST /api/v1/imports/calibration`: a calibration export from the Step 6 study.
+3. `POST /api/v1/imports/calibration`: a calibration export, from the Step 6 study (format 1)
+   or the window study (format 2, every window W = 7 … 35 days).
+3. Optional: `POST /api/v1/jobs/validation` with `{"dataset_id": …}` checks the uncertainty on
+   the dataset's own history (see [Modes](#modes-m0-m1-m2-and-the-stock-check)).
 4. `POST /api/v1/jobs/forecast` with `{"dataset_id": …}`, then poll `GET /api/v1/jobs/{id}`.
    Optional fields:
    - `planner`: `grid` (default) gives one line per series for every calibrated lead time and
@@ -39,12 +42,16 @@ INVENTRA_API_KEY=<a long random string> uv run inventra-api
      terms, stock counts and open orders (see [Supply planner](#supply-planner));
    - `service_level` (supply planner only, default 0.95): must be a level of the calibration
      run, otherwise the job fails and names the available levels;
+   - `validation_run_id` and `monitoring_run_id` (supply planner only): default to the
+     dataset's newest validation and monitoring runs;
    - `case_pack` (grid planner only), `seed_demo_stock`.
 5. Download the results:
    - `GET /api/v1/exports/{recommendation_run_id}/orders.csv?lead_time_days=7&service_level=0.95`
      (supply runs: `service_level` only, since each line has its supplier's lead time)
    - `GET /api/v1/exports/{recommendation_run_id}/forecasts.csv`
    - `GET /api/v1/exports/{recommendation_run_id}/purchase-orders.csv` (supply runs only)
+6. Later, after importing newer sales: `POST /api/v1/jobs/monitoring` with
+   `{"dataset_id": …}` (optional `recommendation_run_ids`) scores the earlier supply lines.
 
 Provenance: `GET /api/v1/datasets[/{id}]` (with the gap report) and `GET /api/v1/runs[/{id}]`.
 
@@ -195,10 +202,12 @@ A job with `"planner": "supply"` plans each series from its catalog data. The ru
   terms".
 - **Lead time and review period:** the item's lead time for that supplier (else the supplier's
   default), and the longest gap between the supplier's order days (7 without order days).
-- **Uncertainty:** taken from the calibration entry with the same window W = L + R. When W was
-  not calibrated, the error of the next longer calibrated window is used **in units**, and the
-  line says "uncertainty borrowed from W=…, not validated". A window longer than every calibrated
-  one gets `status` "lead time beyond calibration".
+- **Uncertainty:** taken from the calibration entry with the same window W = L + R (with a
+  format-2 calibration, every W from 7 to 35 days has an anchor or interpolated entry). When W
+  was not calibrated, the error of the next longer calibrated window is used **in units**, and
+  the line says "uncertainty borrowed from W=…, not validated". A window longer than every
+  calibrated one gets `status` "lead time beyond calibration", unless the item has
+  `min_stock`/`max_stock` (mode M0).
 - **Stock:** the newest real count (stock count or stock import), rolled forward by recorded
   sales when it is older than the last sales day. On order is the outstanding quantity on the
   current open-orders snapshot.
@@ -208,10 +217,41 @@ A job with `"planner": "supply"` plans each series from its catalog data. The ru
 
 `orders.csv` from a supply run adds `supplier_id`, `supplier_sku`, `pack_size`, `moq`,
 `unit_cost`, `currency`, `order_value`, `stock_counted_on`, `on_hand_counted`,
-`sold_since_count`, `on_order_source`, `quantity_steps` and `uncertainty` (empty for grid runs,
+`sold_since_count`, `on_order_source`, `quantity_steps`, `uncertainty`, `mode` and
+`stock_check` (empty for grid runs,
 except `pack_size`, which is the job's case pack). `purchase-orders.csv` has one block per supplier
 and store: a `line` row per item to order, then a `total` row with the order value, the
 supplier's minimum and the shortfall. Quantities are never topped up to reach the minimum.
+
+## Modes M0, M1, M2 and the stock check
+
+Every supply line has a `mode` (rules in [serving.md](serving.md#modes-on-supply-planner-lines-migration-0007)):
+
+- **M2, validated on this dataset:** the window's uncertainty cell passed this dataset's own
+  validation run (or the benchmark's own calibration, for the benchmark itself) and no
+  monitoring run demoted it;
+- **M1, provisional:** transferred, borrowed or not validated uncertainty;
+- **M0, rule-based:** too little history, a kg or l item, or a window beyond calibration, for
+  items with `min_stock` and `max_stock` in the items file: order up to max once the position is
+  at or below min. Without them, the series is listed with its reason and no quantity.
+
+**Stock check:** a count that differs from the previous count minus the sales since plus the
+quantity received since (open-order lines, dated by expected day, else order day) by more than
+3 units and 20% gives `status` "count this item", `order_quantity` 0 and the reason in the
+warnings; the breakdown keeps the quantity it would have ordered. Demo stock or a count more
+than 14 days old only adds the warning "stock unverified" and keeps the quantity.
+
+**Validation job** (`POST /api/v1/jobs/validation`): rolling weekly origins on the dataset's
+own sales, gates of at least 8 origins per half, 200 windows per cell, coverage within ±0.05
+and a window MAE below the naive and seasonal-naive references. The run
+(`GET /api/v1/runs/{id}`, kind `validation`) lists every check and the gate it failed. On the
+six-item retail extract (four months) nothing passes: 4 calibration and 5 validation origins,
+138 validation windows.
+
+**Monitoring job** (`POST /api/v1/jobs/monitoring`): scores supply lines whose protection
+window is covered by the dataset's sales (covered when sales ≤ order-up-to level, plus the mean
+error), and demotes an M2 cell with at least 30 scored lines and coverage more than 0.05 from
+the service level. `GET /api/v1/runs?kind=monitoring` lists them.
 
 ## Calibration status on imported data
 
@@ -262,7 +302,8 @@ Exports are anchored on one recommendation run:
 
 ## Jobs: single process only
 
-A forecast job runs in a background thread, and only one runs at a time:
+A job (forecast, validation or monitoring) runs in a background thread, and only one runs at a
+time:
 
 - **Busy:** a second request while one runs gets 409.
 - **Scope:** the lock and the job registry are in memory in **one process**. Running several

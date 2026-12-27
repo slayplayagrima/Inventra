@@ -95,7 +95,13 @@ uv run python -m inventra.inventory.study \
     SS = q_W' x sqrt(F_W' + 1), the safety stock of the longer window. It is not scaled down
     to W, because that scaling was never measured. The line says "uncertainty borrowed from
     W=W', not validated", and `uncertainty_validated` is false.
-  - W longer than every calibrated window: no quantity ("lead time beyond calibration").
+  - W longer than every calibrated window: no forecast-based quantity ("lead time beyond
+    calibration"); see the modes below.
+  - With a format-2 calibration ([results/calibration-windows.md](results/calibration-windows.md))
+    every W from 7 to 35 days has its own entry: an anchor (W = 7, 9, 14, 21, 28, 35, calibrated)
+    or an interpolated one (q linear in W between the neighbouring anchors). An interpolated
+    entry is validated only when both anchors and every held-out window (W = 10, 17, 24) passed
+    the Step 6 rule on the M5 test folds.
 - **Validation status:** each line keeps `calibration_status` (`transferred` for imported data)
   and `calibration_status_on_benchmark`, the status of the entry it used for that segment and
   service level. For example, a smooth series at 0.90 stays `not_validated` if that cell was not
@@ -107,6 +113,13 @@ uv run python -m inventra.inventory.study \
   list's `quantity_steps`.
 - **Minimum order value:** per supplier and store, the total value is compared with the
   supplier's minimum. A shortfall is reported, and quantities are not topped up.
+- **Mode:** M2 when the line's uncertainty cell was validated on this dataset's own history
+  (`services.validation`) and not demoted by monitoring; M1 for any other calibrated
+  uncertainty; M0, the item's own min/max rule, for too little history, kg or l items, or a
+  window beyond calibration. See [serving.md](serving.md#modes-on-supply-planner-lines-migration-0007).
+- **Stock check** (`planner.check_stock`): the quantity is withheld ("count this item") only
+  when the count differs from the previous count minus sales plus receipts by more than 3
+  units and 20%; demo stock or a count more than 14 days old only warns ("stock unverified").
 
 ## Assumptions and limits
 
@@ -114,7 +127,11 @@ uv run python -m inventra.inventory.study \
   no costs (trade-offs only). The supply planner takes L, R, pack sizes and MOQs from the
   catalog, and still assumes the recorded lead times are right and fixed.
 - **Borrowed uncertainty:** a borrowed safety stock is the longer window's own. How it compares
-  with a safety stock calibrated for the shorter window has not been measured.
+  with a safety stock calibrated for the shorter window has not been measured. With a format-2
+  calibration only W below 7 days is borrowed.
+- **Interpolated uncertainty:** checked only at the held-out W = 10, 17 and 24 on the M5 sample;
+  on a shop's data it is checked by that shop's validation run, which needs far more history
+  than the test extract has.
 - **Censored demand:** recorded sales stand in for demand, and true demand on stockout days is
   unknown.
 - **Pooled calibration:** errors are pooled per segment, and the sqrt(F + 1) scaling is an
